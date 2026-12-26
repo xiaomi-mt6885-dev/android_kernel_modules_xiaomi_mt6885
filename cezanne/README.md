@@ -8,10 +8,18 @@ and aarch64-linux-gnu-gcc with static libc.
 BACKUPS (default ../backups) must contain official.img (MIUI V14.0.5.0
 SJNCNXM boot v2), dtbo.img from the device and fstab.emmc, fstab.mt6885,
 fstab.mt6889 copied from its running /vendor/etc. These files are ROM
-specific. The output ../out/test001.img keeps the original Android init
+specific. The output ../out/test003.img keeps the original Android init
 and supplied mount flags including formattable. Back up user data first.
 
 Early PID 1 loads the watchdog, clock gates, UFS, PHY and MTU3 before
 handing off to Android. Diagnostic kernel snapshots use bytes [8,12) MiB
 of the 40 MiB expdb partition only if blank or already marked. Keep logs
 private. No vendor_boot, display stack, root daemon or boot guarantee.
+
+Extract a local log with `python3 cezanne/read_log.py expdb.img > boot.log`.
+The diagnostic build sets watchdog.open_timeout=150. This does not select recovery.
+
+test002 reached Android second stage but Beanpod Keymaster aborted repeatedly.
+test003 stages the MTK RPMB core before UFS, then loads Microtrust 400 after
+storage discovery. The legacy RPMB interface rejects key provisioning.
+Device registration and Android boot need separate runtime validation.

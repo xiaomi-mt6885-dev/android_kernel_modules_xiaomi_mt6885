@@ -90,6 +90,7 @@ int main(int argc, char **argv, char **env)
 	int mounted = mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
 	load("mtk_wdt");
 	if (!load("cezanne-early")) {
+		load("rpmb-mtk-core");
 		load("ufs-mt6885");
 		load("phy-mtk-tphy");
 		load("mtu3");
@@ -99,6 +100,10 @@ int main(int argc, char **argv, char **env)
 	note("super=%d udc=%d\n", !access("/sys/class/block/sdc47", F_OK),
 	     !access("/sys/class/udc/musb-hdrc", F_OK));
 	int fd = open_log();
+	if (fd >= 0)
+		snapshot(fd);
+	if (!access("/sys/class/block/sdc47", F_OK))
+		load("isee");
 	note("expdb=%d android handoff\n", fd >= 0);
 	if (fd >= 0)
 		snapshot(fd);
