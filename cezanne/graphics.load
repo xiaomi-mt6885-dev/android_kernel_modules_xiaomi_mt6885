@@ -3,6 +3,13 @@ cezanne-disp-handoff
 cezanne-mm-clock
 pinctrl-mtk-v2
 pinctrl-mt6885
+pmic-clock
+spmi-mtk-pmif
+mtk-spmi-pmic
+mt6315-regulator
+mtk-pmic-wrap
+mt6397
+mt6359p-regulator
 mtk-icc-core
 mtk_dramc
 mtk-smi

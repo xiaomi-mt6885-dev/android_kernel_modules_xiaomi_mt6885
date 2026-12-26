@@ -79,6 +79,13 @@ put(p, 'clock-names', 'ref')
 for key, v in [('eye-vrt', 3), ('eye-term', 3), ('pre-emphasis', 2), ('intr', 30), ('discth', 7)]:
     cells(p, 'mediatek,' + key, v)
 
+# Stock reg_base_eint references APIRQ. MT6885 has 223 AP lines, 32 debounce.
+cells('/pinctrl', 'mediatek,eint', 0x3f)
+cells('/apirq@1000b000', 'mediatek,total-pin-number', 223)
+cells('/apirq@1000b000', 'interrupt-parent', 1)
+put('/apirq@1000b000', 'reg-name', 'eint')
+put('/pwrap@10026000/mt6359-pmic/mt6359regulator/ldo_vsram_others',
+    'regulator-compatible', 'ldo-vsram-others')
 # Clock and regulator providers are not ready to power the GPU yet.
 put('/mali@13000000', 'status', 'disabled')
 put("/dp_intf@14125000", "status", "disabled")
@@ -182,5 +189,5 @@ order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert set(order) == set(graphics.decode().split()) - {n.decode() for n in late}
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test012.img').write_bytes(result)
+(out / 'test014.img').write_bytes(result)
 print(check)

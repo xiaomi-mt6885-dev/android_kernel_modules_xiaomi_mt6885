@@ -58,3 +58,22 @@ the two read faults or STREAM_EOF timeout was observed during sampling.
 SurfaceFlinger still aborts with "no suitable EGLConfig found". No boot
 completion or visible frame confirmed. Boot SHA256
 e45448e4e91a657f046a47c4193b5b68e75c0c79228148b3624b5a1c3e38fd33.
+
+## MT6885 GPU supplies (test013–014)
+
+Run graphics.sh first, then build.sh (includes power.sh). Keep the matching
+vendor output from graphics.sh. For test014 the PMIC clocks, PMIF, SPMI
+PMIC, MT6315, PWRAP, MT6397 and MT6359P regulator modules load before DRM.
+No voltage targets or GPU power transitions are requested by the diagnostic.
+The MT6885 4.14 APIRQ block is referenced via mediatek,eint; its 223 lines
+use legacy numbering. PMIF and SPMI master offsets match the MT6873 tables
+for all 45 and 12 entries respectively. Test013 live insertion found chip
+ID 0x15 on slaves 3, 6 and 7, and both supplies measured 750000 uV.
+The optional out/ko/mfg-state.ko reads only the always-on SPM registers.
+On test012 all MFG0..6 controls read 0x1112 (off). Do not access GPU MMIO
+until rails, domains, isolation and clocks are verified.
+
+test014 cold module registration: both 7_vbuck1 and vsram_others had
+the correct of_node links and were enabled at 750 mV. DSI-1 remained
+connected/enabled after manual DRM load. SurfaceFlinger still restarts.
+Boot SHA256 abbac4050e2f34a6e44e0112d9b9132a6eced867d0e0a87fefb3b1709e4e7d8e.

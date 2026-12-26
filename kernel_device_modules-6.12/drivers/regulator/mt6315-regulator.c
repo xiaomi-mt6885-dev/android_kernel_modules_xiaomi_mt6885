@@ -374,16 +374,22 @@ static int mt6315_regulator_probe(struct platform_device *pdev)
 	if (pdata->size > ARRAY_SIZE(mt6315_regulators))
 		return -EINVAL;
 
-	/* Cannon keeps the slave ID prefix used by the MT6853 board DT. */
-	if (of_machine_is_compatible("xiaomi,cannon") &&
-	    chip->slave_id == MT6315_SLAVE_ID_3) {
+	/* Legacy Xiaomi DT nodes include the SPMI slave ID. */
+	if ((of_machine_is_compatible("xiaomi,cannon") &&
+	     chip->slave_id == MT6315_SLAVE_ID_3) ||
+	    of_machine_is_compatible("xiaomi,cezanne")) {
 		info = devm_kmemdup(dev, mt6315_regulators,
 				    sizeof(mt6315_regulators), GFP_KERNEL);
 		if (!info)
 			return -ENOMEM;
-		info[MT6315_ID_VBUCK1].desc.of_match = "3_vbuck1";
-		info[MT6315_ID_VBUCK3].desc.of_match = "3_vbuck3";
-		info[MT6315_ID_VBUCK4].desc.of_match = "3_vbuck4";
+		for (i = 0; i < pdata->size; i++) {
+			const char *match = devm_kasprintf(dev, GFP_KERNEL, "%u_%s",
+				chip->slave_id, info[i].desc.of_match);
+
+			if (!match)
+				return -ENOMEM;
+			info[i].desc.of_match = match;
+		}
 	}
 
 	config.dev = dev;

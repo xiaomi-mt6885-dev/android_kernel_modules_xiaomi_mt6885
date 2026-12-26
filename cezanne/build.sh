@@ -35,8 +35,9 @@ cp -r kernel_device_modules-6.12/drivers/tee/teei/400/. "$o/isee/"
 echo "subdir-ccflags-y += -DCONFIG_MICROTRUST_TEE_SUPPORT_MODULE=1 -DCONFIG_MICROTRUST_TZ_DRIVER_MODULE=1 -DCONFIG_MICROTRUST_VFS_DRIVER_MODULE=1 -DCONFIG_MICROTRUST_KEYMASTER_DRIVER_MODULE=1 -DCONFIG_MICROTRUST_FP_DRIVER_MODULE=1 -DCONFIG_MICROTRUST_TZ_LOG=1" >> "$o/isee/Makefile"
 make -s -C "$g/common" O="$g/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$o/isee" -j8 modules
 llvm-strip --strip-debug -o "$o/ko/isee.ko" "$o/isee/isee.ko"
+bash cezanne/power.sh
 while read -r name; do
- [[ "$name" == cezanne-*-clock || "$name" == cezanne-disp-handoff ]] && continue
+ [[ "$name" == pmic-clock || "$name" == cezanne-*-clock || "$name" == cezanne-disp-handoff ]] && continue
  file=$(find "$o/vendor" "$g/modules/gki-ko/ack-helpers" -name "$name.ko" -print -quit)
  test -n "$file" || { echo "Run bash cezanne/graphics.sh first: missing $name"; exit 1; }
  llvm-strip --strip-debug -o "$o/ko/$name.ko" "$file"

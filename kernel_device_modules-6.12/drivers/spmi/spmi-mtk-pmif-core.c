@@ -2628,6 +2628,10 @@ static const struct of_device_id mtk_spmi_match_table[] = {
 		.compatible = "mediatek,mt6858-spmi",
 		.data = &mt6xxx_pmif_arb,
 	}, {
+		/* MT6885 shares the MT6873 channel and master register layout. */
+		.compatible = "mediatek,mt6885-pmif",
+		.data = &mt6873_pmif_arb,
+	}, {
 		.compatible = "mediatek,mt6873-spmi",
 		.data = &mt6873_pmif_arb,
 	}, {
