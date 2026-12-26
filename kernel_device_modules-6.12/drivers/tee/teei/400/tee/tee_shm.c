@@ -299,7 +299,7 @@ struct tee_shm *isee_shm_alloc(struct tee_context *ctx, size_t size, u32 flags)
 	return shm;
 
 err_shm_free:
-	tee_shm_release(shm);
+	isee_shm_free(shm);
 
 	return ret;
 }

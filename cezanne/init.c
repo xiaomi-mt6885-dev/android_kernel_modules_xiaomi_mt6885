@@ -99,6 +99,9 @@ int main(int argc, char **argv, char **env)
 		usleep(100000);
 	note("super=%d udc=%d\n", !access("/sys/class/block/sdc47", F_OK),
 	     !access("/sys/class/udc/musb-hdrc", F_OK));
+	for (int i = 0; i < 20 && access("/sys/class/rpmb/rpmb0/dev", F_OK); i++)
+		usleep(50000);
+	note("rpmb0=%d\n", !access("/sys/class/rpmb/rpmb0/dev", F_OK));
 	int fd = open_log();
 	if (fd >= 0)
 		snapshot(fd);

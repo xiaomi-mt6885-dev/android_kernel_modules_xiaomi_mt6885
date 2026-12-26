@@ -130,5 +130,5 @@ assert packed['kernel'] == kernel and packed['dtb'][64:] == blob
 actual = read_cpio(gzip.decompress(packed['ramdisk']))
 for name in fstabs + ['init', 'cezanne-init']:
     assert actual[name][1] == entries[name][1]
-(out / 'test003.img').write_bytes(result)
+(out / 'test004.img').write_bytes(result)
 print(check)

@@ -413,6 +413,7 @@ int soter_invoke_func(struct tee_context *ctx, struct tee_ioctl_invoke_arg *arg,
 		msg_arg->ret_origin = TEEC_ORIGIN_COMMS;
 	}
 
+	pr_info_ratelimited("isee: invoke ret=%#x origin=%u\n", msg_arg->ret, msg_arg->ret_origin);
 	arg->ret = msg_arg->ret;
 	arg->ret_origin = msg_arg->ret_origin;
 out:

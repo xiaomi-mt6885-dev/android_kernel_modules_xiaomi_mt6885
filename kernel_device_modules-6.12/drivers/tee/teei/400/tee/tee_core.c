@@ -667,6 +667,8 @@ static int tee_ioctl_set_hostname(struct tee_context *ctx,
 	return 0;
 }
 
+#include <linux/dma-buf.h>
+
 static int tee_ioctl_shm_id(struct tee_context *ctx, unsigned long uaddr)
 {
 	struct tee_device *teedev = ctx->teedev;
@@ -692,6 +694,33 @@ static int tee_ioctl_shm_id(struct tee_context *ctx, unsigned long uaddr)
 	return shm->id;
 }
 
+/* The 4.14 HAL supports fd-backed buffers as well as direct mmap. */
+static int tee_ioctl_shm_alloc(struct tee_context *ctx, void __user *arg)
+{
+	struct tee_ioctl_shm_alloc_data data;
+	struct tee_shm *shm;
+	int fd;
+
+	if (copy_from_user(&data, arg, sizeof(data)))
+		return -EFAULT;
+	if (data.flags || !data.size || data.size > INT_MAX)
+		return -EINVAL;
+	shm = isee_shm_alloc(ctx, data.size, TEE_SHM_MAPPED | TEE_SHM_DMA_BUF);
+	if (IS_ERR(shm))
+		return PTR_ERR(shm);
+	data.id = shm->id;
+	data.size = shm->size;
+	data.flags = shm->flags;
+	if (copy_to_user(arg, &data, sizeof(data)))
+		fd = -EFAULT;
+	else
+		fd = dma_buf_fd(shm->dmabuf, O_CLOEXEC);
+	/* On success the installed fd owns the original reference. */
+	if (fd < 0)
+		isee_shm_put(shm);
+	return fd;
+}
+
 static int tee_ioctl_shm_release(struct tee_context *ctx, unsigned long arg)
 {
 	int shm_id = 0;
@@ -705,6 +734,10 @@ static int tee_ioctl_shm_release(struct tee_context *ctx, unsigned long arg)
 		return PTR_ERR(shm);
 	}
 
+	if (shm->flags & TEE_SHM_DMA_BUF) {
+		isee_shm_put(shm);
+		return -EINVAL;
+	}
 	isee_shm_kfree(shm);
 
 	return 0;
@@ -725,6 +758,10 @@ long tee_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case TEE_IOC_VERSION:
 		retVal = tee_ioctl_version(ctx, uarg);
+		break;
+	case TEE_IOC_SHM_ALLOC:
+		retVal = tee_ioctl_shm_alloc(ctx, uarg);
+		pr_info_ratelimited("isee: shm_alloc rc=%ld\n", retVal);
 		break;
 	case TEE_IOC_SHM_RELEASE:
 		retVal = tee_ioctl_shm_release(ctx, arg);
@@ -770,6 +807,8 @@ long tee_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 #endif
 		mutex_unlock(&ctx->mutex);
 
+	if (retVal < 0)
+		pr_warn_ratelimited("isee: ioctl %#x rc=%ld\n", cmd, retVal);
 	return retVal;
 }
 
@@ -799,6 +838,7 @@ static int tee_mmap(struct file *filp, struct vm_area_struct *vma)
 		shm->uaddr = vma->vm_start;
 
 exit:
+	pr_info_ratelimited("isee: mmap size=%zu rc=%d\n", size, retVal);
 	mutex_unlock(&ctx->mutex);
 
 	return retVal;
