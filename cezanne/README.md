@@ -118,3 +118,16 @@ launcher started. The panel was visually confirmed and screencap produced
 This is a development image. No input devices yet, battery absent in
 Android, no verified charging, suspend or DVFS. GPU runs at 26 MHz.
 Kbase still warns about hrtimer setup at probe.
+
+### test023 watchdog handoff
+
+test022 restarted with boot reason Watchdog after the 135 s console mark.
+The ROM has no observed watchdog takeover. Use watchdog.open_timeout=0
+to keep the kernel servicing the running hardware watchdog until userspace
+opens it. The GKI Image and ramdisk contents match test022.
+The same boot ID survived 185 seconds with sys.boot_completed=1.
+This does not mean Android services were stable: composer@2.3 crashed
+in DrmModeCrtc::setReqSize during virtual display creation. SurfaceFlinger
+and system_server restarted and the lock screen returned. Bluetooth HCI
+initialization also failed. Input and battery support remain outstanding.
+Boot SHA256 41c7caa046a4cba1f6883ae4ad9d4a1db041aaf5cec2f56e2a403fac6836c266.

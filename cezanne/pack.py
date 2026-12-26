@@ -42,7 +42,7 @@ put('/chosen', 'bootargs', 'console=tty0 root=/dev/ram loglevel=7 log_buf_len=4M
     'printk.devkmsg=on panic=10 clk_ignore_unused pd_ignore_unused '
     'regulator_ignore_unused fw_devlink=permissive firmware_class.path=/vendor/firmware '
     'ramoops.mem_address=0x4d010000 ramoops.mem_size=0xe0000 ramoops.record_size=0x1000 '
-    'ramoops.ftrace_size=0x1000 watchdog.open_timeout=150 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000')
+    'ramoops.ftrace_size=0x1000 watchdog.open_timeout=0 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000')
 put('/toprgu@10007000', 'compatible', 'mediatek,mt6885-wdt', 'mediatek,mt6589-wdt')
 u = '/ufshci@11270000'
 put(u, 'compatible', 'mediatek,mt6885-ufshci', 'mediatek,ufshci')
@@ -206,5 +206,5 @@ for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
             'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
     assert order.index(dep) < order.index('ged')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test022.img').write_bytes(result)
+(out / 'test023.img').write_bytes(result)
 print(check)
