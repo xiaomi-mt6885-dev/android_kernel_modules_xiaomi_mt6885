@@ -79,6 +79,7 @@ static int ge_entry_release(struct inode *inode, struct file *file)
 }
 
 static const struct file_operations GEEntry_fops = {
+	.owner = THIS_MODULE,
 	.release = ge_entry_release,
 };
 

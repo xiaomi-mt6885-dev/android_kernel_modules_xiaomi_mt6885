@@ -14,12 +14,16 @@
  */
 #define GE_ALLOC_STRUCT_NUM 22
 #define GE_ALLOC_STRUCT_NUM_LEGACY 18
+#define GE_ALLOC_STRUCT_NUM_CEZANNE 14
 #define GE_MAX_REGION_SIZE 8192
+
+extern bool ged_ge_only;
 
 static inline bool ged_ge_region_num_valid(int region_num)
 {
 	return region_num == GE_ALLOC_STRUCT_NUM ||
-		region_num == GE_ALLOC_STRUCT_NUM_LEGACY;
+		region_num == GE_ALLOC_STRUCT_NUM_LEGACY ||
+		(ged_ge_only && region_num == GE_ALLOC_STRUCT_NUM_CEZANNE);
 }
 
 GED_ERROR ged_ge_init(void);

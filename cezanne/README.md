@@ -77,3 +77,44 @@ test014 cold module registration: both 7_vbuck1 and vsram_others had
 the correct of_node links and were enabled at 750 mV. DSI-1 remained
 connected/enabled after manual DRM load. SurfaceFlinger still restarts.
 Boot SHA256 abbac4050e2f34a6e44e0112d9b9132a6eced867d0e0a87fefb3b1709e4e7d8e.
+
+## GPU bring-up (test015–017)
+
+This supersedes the manual DRM steps above. Build with graphics.sh then
+build.sh. The boot loader leaves MFG off. cez-mfg holds the two verified
+750 mV rails, selects clk26m, starts MFG0/1, releases bus protection and
+uses the shader-present bitmap to start MFG2–6. This is a bring-up mode,
+not runtime PM or DVFS. Do not suspend or use as a daily kernel.
+On failure the ready flag remains false; reset before retrying.
+
+Test015 expdb confirmed GPU ID 0x90800011, shader mask 0x660067 and
+both DRM nodes. Test016 checks /sys/module/cez_mfg/parameters/ready
+before inserting Kbase. GPU IRQ and /dev/mali0 worked, but Android's
+first open after switch_root could not load valhall-1691526.wa.
+Test017 uses the existing 440-byte boot firmware (byte-identical to
+the Cezanne 4.14 firmware) and retains it at Kbase probe.
+
+## Graphics and system startup (test018–022)
+
+test018 fixed the CPIO directory order and confirmed that Kbase retained
+the 440-byte WA firmware. test019 added the MTK DMA heaps. test020 uses
+the GED gralloc-extra bridge only, with DVFS disabled. test021 added
+I2C7 and I2C9 with their original channel offsets and AW2015 LEDs.
+Both chips reported 0x31, all six LED class devices appeared, and the
+boot animation was visible on the panel. SurfaceFlinger stayed alive but
+PersistentDataBlockService timed out because Android 17's ueventd rules
+require /dev/block/platform/bootdevice/by-name instead of 11270000.ufshci.
+test022 restores this legacy host name before the UFS driver binds.
+The official DTBO and the running ROM's fstab are unchanged.
+
+### Verified test022 checkpoint
+
+Stock DTBO SHA256 8594f92a3ed36f6ba21516f04a4e6ca84f6d2f1e2b3fb7e425ff4d24860c3c83.
+Boot v2 SHA256 8d2faeda8da7da8c84440db2f71c4cf93845636b10091bea6c81f0bb22ec42fe.
+On Cezanne Android 17, the stock ueventd path resolved, system_server
+passed phase 500, sys.boot_completed reached 1, bootanim stopped and the
+launcher started. The panel was visually confirmed and screencap produced
+1080x2400. Authenticated adb root worked with SELinux enforcing.
+This is a development image. No input devices yet, battery absent in
+Android, no verified charging, suspend or DVFS. GPU runs at 26 MHz.
+Kbase still warns about hrtimer setup at probe.

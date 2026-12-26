@@ -271,10 +271,11 @@ int kbase_dummy_job_wa_cache(struct kbase_device *kbdev)
 {
 	int err;
 
-	/* Cannon supplies the blob on the boot ramdisk. The first open can
+	/* Cannon and Cezanne supply the blob on the boot ramdisk. The first open can
 	 * occur after switch_root, when that firmware path is gone.
 	 */
-	if (!of_machine_is_compatible("xiaomi,cannon") || !wa_blob_load_needed(kbdev))
+	if ((!of_machine_is_compatible("xiaomi,cannon") &&
+	     !of_machine_is_compatible("xiaomi,cezanne")) || !wa_blob_load_needed(kbdev))
 		return 0;
 
 	err = request_firmware(&kbdev->dummy_job_wa_firmware,

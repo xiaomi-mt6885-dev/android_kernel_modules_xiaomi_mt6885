@@ -113,8 +113,25 @@ int main(int argc, char **argv, char **env)
 	FILE *list = fopen("/graphics.load", "r");
 	if (list) {
 		char name[64];
-		while (fscanf(list, "%63s", name) == 1)
+		while (fscanf(list, "%63s", name) == 1) {
+			if (!strcmp(name, "mali_kbase_mt6885")) {
+				char ready = 0;
+				int state = open("/sys/module/cez_mfg/parameters/ready",
+						 O_RDONLY | O_CLOEXEC);
+				if (state >= 0) {
+					if (read(state, &ready, 1) != 1)
+						ready = 0;
+					close(state);
+				}
+				if (ready != 'Y') {
+					note("MFG not ready, skipping Kbase\n");
+					continue;
+				}
+				if (fd >= 0)
+					snapshot(fd);
+			}
 			load(name);
+		}
 		fclose(list);
 	}
 	note("drm card0=%d dsi=%d\n", !access("/sys/class/drm/card0", F_OK),

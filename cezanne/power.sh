@@ -17,10 +17,10 @@ for pair in spmi:spmi-mtk-pmif mfd:mtk-spmi-pmic regulator:mt6315-regulator; do
  llvm-strip --strip-debug -o "$o/ko/$ko" "$dir/$ko"
 done
 mkdir -p "$o/mfg"
-cp cezanne/{mfg-state,pmic-clock}.c "$o/mfg/"
-echo 'obj-m += mfg-state.o pmic-clock.o' >"$o/mfg/Kbuild"
+cp cezanne/{mfg-state,pmic-clock,cez-mfg}.c "$o/mfg/"
+echo 'obj-m += mfg-state.o pmic-clock.o cez-mfg.o' >"$o/mfg/Kbuild"
 make -s -C "$g/common" O="$g/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$o/mfg" -j6 modules
-for ko in mfg-state pmic-clock; do
+for ko in mfg-state pmic-clock cez-mfg; do
  llvm-strip --strip-debug -o "$o/ko/$ko.ko" "$o/mfg/$ko.ko"
 done
 for ko in soc/mediatek/mtk-pmic-wrap mfd/mt6397 regulator/mt6359p-regulator; do

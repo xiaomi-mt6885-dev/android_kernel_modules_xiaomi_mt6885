@@ -86,8 +86,10 @@ cells('/apirq@1000b000', 'interrupt-parent', 1)
 put('/apirq@1000b000', 'reg-name', 'eint')
 put('/pwrap@10026000/mt6359-pmic/mt6359regulator/ldo_vsram_others',
     'regulator-compatible', 'ldo-vsram-others')
-# Clock and regulator providers are not ready to power the GPU yet.
-put('/mali@13000000', 'status', 'disabled')
+# Early Kbase is gated by verified GPU power.
+put('/mali@13000000', 'status', 'okay')
+# The fixed 26 MHz MFG bring-up has no OPP provider for full GED.
+cells('/ged', 'xiaomi,gralloc-extra-only')
 put("/dp_intf@14125000", "status", "disabled")
 cells('/disp_aal@14009000', 'mtk-dre30-support', 0)
 put('/dp_tx@14800000', 'status', 'disabled')
@@ -123,6 +125,12 @@ for hwid, node in enumerate(['/gce_mbox@10228000', '/gce_mbox_m@10318000']):
     assert bytes(int(x,16) for x in sp.check_output(['fdtget','-t','bx',dt,node,'default-tokens']).split()) == encoded
     cells(node, 'gce-hwid', hwid)
     cells(node, 'error-irq-bug-on', 0)
+for bus, path in [(7, '/i2c7@11D03000'), (9, '/i2c9@11CB1000')]:
+    put('/aliases', 'i2c' + str(bus), path)
+    put(path, 'compatible', 'mediatek,mt6873-i2c')
+    put(path, 'status', 'okay')
+    cells(path, 'ch-offset-i2c', 0x100 if bus == 9 else 0)
+
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
@@ -133,7 +141,9 @@ for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (
 for node in [u, m]:
     assert sp.check_output(['fdtget', merged, node, 'status']).strip() == b'okay'
 
-assert sp.check_output(['fdtget', merged, '/mali@13000000', 'status']).strip() == b'disabled'
+assert sp.check_output(['fdtget', merged, '/mali@13000000', 'status']).strip() == b'okay'
+assert sp.check_output(['fdtget', merged, '/ged', 'compatible']).strip() == b'mediatek,ged'
+assert 'xiaomi,gralloc-extra-only' in sp.check_output(['fdtget', '-p', merged, '/ged'], text=True).split()
 blob = dt.read_bytes()
 struct.pack_into('>I', table, 4, len(blob)+64)
 struct.pack_into('>I', table, 32, len(blob))
@@ -143,14 +153,17 @@ entries = read_cpio(gzip.decompress(parts['ramdisk']))
 fstabs = ['fstab.mt6885', 'fstab.mt6889', 'fstab.emmc']
 for name in fstabs:
     entries[name] = entries[name][0], (src / name).read_bytes()
+entries['lib'] = entry(0o040755)
+wa = (Path(__file__).resolve().parents[1] / 'cannon/firmware/valhall-1691526.wa').read_bytes()
+assert hashlib.sha256(wa).hexdigest() == '1a52a7f3c7c8b15e13e226d0956091621a83baafd80a3f93debb8271110e5951'
+entries['lib/firmware'] = entry(0o040755)
+entries['lib/firmware/valhall-1691526.wa'] = entry(0o100644, wa)
 entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
-for name in ['lib', 'lib/modules']:
+for name in ['lib/modules']:
     entries[name] = entry(0o040755)
 graphics = Path(__file__).with_name('graphics.load').read_bytes()
-# Probe DRM from authenticated ADB, after checking clocks.
-late = {b'mtk_iommu', b'mediatek-drm'}
-early = b''.join(n for n in graphics.splitlines(True) if n.strip() not in late)
-entries['graphics.load'] = entry(0o100644, early)
+# init checks the read-only MFG ready flag before Kbase.
+entries['graphics.load'] = entry(0o100644, graphics)
 policy = (src / 'plat_sepolicy.cil').read_bytes()
 assert hashlib.sha256(policy).hexdigest() == '96320f4ed4f982adb0e69cf3e61a92d2677f8fc357123f2f2e3d43daa9aaff45'
 entries['userdebug_plat_sepolicy.cil'] = entry(0o100644, policy)
@@ -183,11 +196,15 @@ result.extend(bytes((64 << 20) - len(result)))
 check, packed = boot_parts(bytes(result))
 assert packed['kernel'] == kernel and packed['dtb'][64:] == blob
 actual = read_cpio(gzip.decompress(packed['ramdisk']))
-for name in fstabs + ['init', 'cezanne-init', 'graphics.load']:
+assert list(actual).index('lib') < list(actual).index('lib/firmware') < list(actual).index('lib/firmware/valhall-1691526.wa')
+for name in fstabs + ['init', 'cezanne-init', 'graphics.load', 'lib/firmware/valhall-1691526.wa']:
     assert actual[name][1] == entries[name][1]
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
-assert set(order) == set(graphics.decode().split()) - {n.decode() for n in late}
+assert len(order) == len(set(order))
+for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
+            'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
+    assert order.index(dep) < order.index('ged')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test014.img').write_bytes(result)
+(out / 'test022.img').write_bytes(result)
 print(check)

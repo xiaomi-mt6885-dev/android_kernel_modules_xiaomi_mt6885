@@ -93,6 +93,7 @@ static char *cannon_probe_stage = "not-probed";
 module_param_named(probe_stage, cannon_probe_stage, charp, 0444);
 static int cannon_probe_error;
 module_param_named(probe_error, cannon_probe_error, int, 0444);
+bool ged_ge_only;
 
 static int ged_pdrv_probe(struct platform_device *pdev);
 static void ged_pdrv_remove(struct platform_device *pdev);
@@ -223,6 +224,24 @@ static long ged_dispatch(struct file *pFile,
 	int ret = -EFAULT;
 	void *pvIn = NULL, *pvOut = NULL;
 
+	/* Do not dispatch into uninitialised DVFS, KPI or fence services. */
+	if (ged_ge_only) {
+		switch (GED_GET_BRIDGE_ID(psBridgePackageKM->ui32FunctionID)) {
+		case GED_BRIDGE_COMMAND_GE_ALLOC:
+		case GED_BRIDGE_COMMAND_GE_GET:
+		case GED_BRIDGE_COMMAND_GE_SET:
+		case GED_BRIDGE_COMMAND_GE_INFO:
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+		if (psBridgePackageKM->i32InBufferSize >
+		    GE_MAX_REGION_SIZE + sizeof(struct GED_BRIDGE_IN_GE_SET) ||
+		    psBridgePackageKM->i32OutBufferSize >
+		    GE_MAX_REGION_SIZE + sizeof(struct GED_BRIDGE_OUT_GE_GET))
+			return -EINVAL;
+	}
+
 	/* We make sure the both size are GE 0 integer.
 	 */
 	if (psBridgePackageKM->i32InBufferSize > 0 &&
@@ -233,19 +252,16 @@ static long ged_dispatch(struct file *pFile,
 		if (GED_BRIDGE_COMMAND_GE_ALLOC ==
 				GED_GET_BRIDGE_ID(
 				psBridgePackageKM->ui32FunctionID)) {
-			/* The stock Cannon gralloc has 18 regions; newer users have
-			 * 22. Bound the copy to a complete known layout, then check
-			 * the copied count as well rather than trusting userspace.
-			 */
+			int bytes = inputBufferSize - (int)sizeof(struct GED_BRIDGE_IN_GE_ALLOC);
+
+			/* Bound the copy to a known layout, then check the copied count. */
 			if (psBridgePackageKM->i32OutBufferSize !=
 				sizeof(struct GED_BRIDGE_OUT_GE_ALLOC)) {
 				ret = -EINVAL;
 				goto dispatch_exit;
 			}
-			if (inputBufferSize != sizeof(struct GED_BRIDGE_IN_GE_ALLOC) +
-				sizeof(uint32_t) * GE_ALLOC_STRUCT_NUM &&
-				inputBufferSize != sizeof(struct GED_BRIDGE_IN_GE_ALLOC) +
-				sizeof(uint32_t) * GE_ALLOC_STRUCT_NUM_LEGACY) {
+			if (bytes <= 0 || bytes % sizeof(uint32_t) ||
+			    !ged_ge_region_num_valid(bytes / sizeof(uint32_t))) {
 				GED_LOGE("Invalid GE_ALLOC input size: %d\n", inputBufferSize);
 				ret = -EINVAL;
 				goto dispatch_exit;
@@ -1064,6 +1080,11 @@ static void ged_pdrv_remove(struct platform_device *pdev)
  */
 static void ged_exit(void)
 {
+	if (ged_ge_only) {
+		remove_proc_entry(GED_DRIVER_DEVICE_NAME, NULL);
+		ged_ge_exit();
+		return;
+	}
 	platform_driver_unregister(&g_ged_pdrv);
 }
 
@@ -1073,6 +1094,28 @@ static void ged_exit(void)
 static int ged_init(void)
 {
 	GED_ERROR err = GED_OK;
+
+	/* Cezanne has a fixed boot clock, not a GPUFreq OPP provider. Keep
+	 * GE's file lifetime tied to this module, not to a platform unbind.
+	 */
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		struct device_node *np = of_find_compatible_node(NULL, NULL, "mediatek,ged");
+
+		ged_ge_only = np && of_device_is_available(np) &&
+			of_property_read_bool(np, "xiaomi,gralloc-extra-only");
+		of_node_put(np);
+	}
+	if (ged_ge_only) {
+		if (ged_ge_init() != GED_OK)
+			return -ENOMEM;
+		if (!proc_create(GED_DRIVER_DEVICE_NAME, 0644, NULL, &ged_proc_fops)) {
+			ged_ge_exit();
+			return -ENOMEM;
+		}
+		cannon_probe_stage = "gralloc-extra";
+		pr_info("ged: Cezanne gralloc_extra ready (no DVFS)\n");
+		return 0;
+	}
 
 	GED_LOGI("@%s: start to init ged driver\n", __func__);
 

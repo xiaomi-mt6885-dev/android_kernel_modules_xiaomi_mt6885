@@ -3,6 +3,10 @@ cezanne-disp-handoff
 cezanne-mm-clock
 pinctrl-mtk-v2
 pinctrl-mt6885
+pinctrl-mtk-common-v2_debug
+i2c-clock
+i2c-mt65xx
+leds-aw2015
 pmic-clock
 spmi-mtk-pmif
 mtk-spmi-pmic
@@ -10,10 +14,12 @@ mt6315-regulator
 mtk-pmic-wrap
 mt6397
 mt6359p-regulator
+cez-mfg
 mtk-icc-core
 mtk_dramc
 mtk-smi
 mtk_iommu
+mtk_system_heap
 mmqos-common
 mtk-cmdq-drv-ext
 cmdq-platform-mt6885
@@ -28,4 +34,7 @@ panel-cezanne-j10
 mediatek-drm
 mtk_gpu_hal
 mtk_gpufreq_wrapper_legacy
+mtk_gpu_qos
+thermal_interface
+ged
 mali_kbase_mt6885
