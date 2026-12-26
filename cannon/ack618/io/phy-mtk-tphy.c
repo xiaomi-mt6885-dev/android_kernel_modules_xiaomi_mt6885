@@ -866,7 +866,8 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
 	u2_phy_pll_26m_set(tphy, instance);
 
 	if (IS_ENABLED(CONFIG_CANNON_BRINGUP) &&
-	    of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy")) {
+	    (of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy") ||
+	     of_device_is_compatible(tphy->dev->of_node, "xiaomi,cezanne-tphy"))) {
 		/* Match the running MT6853 phy_init_soc: UART mode off,
 		 * DP/DM 100K pulls off, and software-owned session inputs. */
 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_UART_MODE);
@@ -894,7 +895,8 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 
 	if (IS_ENABLED(CONFIG_CANNON_BRINGUP) &&
-	    of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy")) {
+	    (of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy") ||
+	     of_device_is_compatible(tphy->dev->of_node, "xiaomi,cezanne-tphy"))) {
 		/* MT6853's working 4.14 recover path keeps the comparator off
 		 * while driving VBUSVALID/AVALID/SESSEND in software. */
 		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
@@ -1476,7 +1478,8 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	 */
 	if (IS_ENABLED(CONFIG_CANNON_BRINGUP) && submode &&
 	    mode == PHY_MODE_USB_DEVICE && instance->type == PHY_TYPE_USB2 &&
-	    of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy")) {
+	    (of_device_is_compatible(tphy->dev->of_node, "xiaomi,cannon-tphy") ||
+	     of_device_is_compatible(tphy->dev->of_node, "xiaomi,cezanne-tphy"))) {
 		void __iomem *acr6 = instance->u2_banks.com + U3P_USBPHYACR6;
 
 		if (!phy->power_count)

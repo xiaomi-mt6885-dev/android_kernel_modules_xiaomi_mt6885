@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT6853 first-stage UFS port.
+ * MT6853 / MT6885 first-stage UFS port.
  *
  * Register/SMC sequences come from the working 4.14 ufs-mtk.c and
  * mediatek/mt6853/ufs-mtk-platform.c (MediaTek, 2019).
@@ -114,7 +114,8 @@ static int mt6853_setup_clocks(struct ufs_hba *hba, bool on,
 	ufshcd_writel(hba, on ? MT6853_XOUFS_REQ : 0, MT6853_XOUFS);
 	ret = readl_poll_timeout(hba->mmio_base + MT6853_XOUFS, val,
 				on ? (val & MT6853_XOUFS_ACK) :
-				     !(val & MT6853_XOUFS_ACK), 50, 2400);
+				     !(val & MT6853_XOUFS_ACK), 50, of_device_is_compatible(hba->dev->of_node,
+					"mediatek,mt6885-ufshci") ? 3000 : 2400);
 	if (ret) {
 		dev_err(hba->dev, "MT6853 reference clock %s ack failed: %#x\n",
 			on ? "on" : "off", val);
@@ -517,6 +518,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(mt6853_pm_ops, mt6853_suspend, NULL);
 
 static const struct of_device_id mt6853_match[] = {
 	{ .compatible = "mediatek,mt6853-ufshci" },
+	{ .compatible = "mediatek,mt6885-ufshci" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mt6853_match);

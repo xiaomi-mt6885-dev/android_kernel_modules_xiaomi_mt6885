@@ -111,7 +111,8 @@ static int mtu3_device_enable(struct mtu3 *mtu)
 		SSUSB_U2_PORT_HOST_SEL));
 
 	if (IS_ENABLED(CONFIG_CANNON_BRINGUP) &&
-	    of_device_is_compatible(mtu->dev->of_node, "xiaomi,cannon-mtu3") &&
+	    (of_device_is_compatible(mtu->dev->of_node, "xiaomi,cannon-mtu3") ||
+	     of_device_is_compatible(mtu->dev->of_node, "xiaomi,cezanne-mtu3")) &&
 	    mtu->ssusb->dr_mode == USB_DR_MODE_PERIPHERAL) {
 		/* The old MT6853 role switch drives IDDIG in IPPC as well as
 		 * the PHY. The upstream gadget-only build has no DRD worker. */
