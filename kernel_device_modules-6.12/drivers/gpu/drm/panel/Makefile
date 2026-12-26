@@ -69,3 +69,4 @@ mediatek-drm-panel-drv-y := mtk_drm_panel_drv.o \
 	mtk_drm_panel_helper_dbi.o \
 	mtk_round_corner/mtk_drm_rc.o
 endif
+obj-$(CONFIG_DRM_PANEL_CEZANNE) += panel-cezanne-j10.o

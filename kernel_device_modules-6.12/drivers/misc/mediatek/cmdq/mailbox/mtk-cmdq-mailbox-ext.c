@@ -3354,11 +3354,12 @@ static s32 cmdq_genpd_init(struct device *dev, struct cmdq *cmdq)
 
 	cmdq_msg("%s num:%d pm_domain:%p mminfra_pd:%d", __func__, genpd_num,
 		dev->pm_domain, cmdq->mminfra_all_on_pwr_idx);
-	/* MT6853 GCE is in infracfg and has no MMINFRA power domain. Its two
+	/* MT6853 and MT6885 GCE is in infracfg and has no MMINFRA power domain. Its two
 	 * real clocks are managed by cmdq_mbox_enable/disable below.
 	 */
 	if (genpd_num == -ENOENT &&
-	    of_device_is_compatible(dev->of_node, "mediatek,mt6853-gce")) {
+	    (of_device_is_compatible(dev->of_node, "mediatek,mt6853-gce") ||
+	     of_device_is_compatible(dev->of_node, "mediatek,mt6885-gce"))) {
 		cmdq->pwr_control_by_mminfra = false;
 		cmdq->pd_mminfra_1 = NULL;
 		return 0;

@@ -65,3 +65,4 @@ obj-$(CONFIG_MTK_CMDQ_MBOX_EXT) += cannon-cmdq-probe.o
 else
 obj-m += cmdq-platform-mt6895.o
 endif
+obj-$(CONFIG_DRM_PANEL_CEZANNE) += cmdq-platform-mt6885.o

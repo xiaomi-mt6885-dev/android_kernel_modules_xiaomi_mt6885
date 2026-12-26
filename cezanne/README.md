@@ -8,13 +8,13 @@ and aarch64-linux-gnu-gcc with static libc.
 BACKUPS (default ../backups) must contain official.img (MIUI V14.0.5.0
 SJNCNXM boot v2), dtbo.img from the device and fstab.emmc, fstab.mt6885,
 fstab.mt6889 copied from its running /vendor/etc. These files are ROM
-specific. The output ../out/test004.img keeps the original Android init
+specific. The output ../out/test007.img keeps the original Android init
 and supplied mount flags including formattable. Back up user data first.
 
 Early PID 1 loads the watchdog, clock gates, UFS, PHY and MTU3 before
 handing off to Android. Diagnostic kernel snapshots use bytes [8,12) MiB
 of the 40 MiB expdb partition only if blank or already marked. Keep logs
-private. No vendor_boot, display stack, root daemon or boot guarantee.
+private. No vendor_boot partition is needed.
 
 Extract a local log with `python3 cezanne/read_log.py expdb.img > boot.log`.
 The diagnostic build sets watchdog.open_timeout=150. This does not select recovery.
@@ -30,3 +30,31 @@ became available, /data mounted and /dev/rpmb0, /dev/isee_tee0 and
 were running. HWC and SurfaceFlinger restarted without DRM or Mali.
 Android boot completion and secure storage transactions remain unverified.
 Boot SHA256 87c11ac8676e26e7242b16dcf1ad34ab062ba438a80fddca2410621b7cdbc3e3.
+
+## Graphics diagnostics (test012)
+
+Use the matching Android 17 plat_sepolicy.cil from the test ROM in BACKUPS
+(SHA256 checked). The debug ramdisk uses the unmodified policy and keeps
+ADB authentication enabled. Run adb root from an authorized host.
+Run bash cezanne/graphics.sh before bash cezanne/build.sh. In addition to
+the GKI paths above, this development build uses the Cannon out-vendor
+Kbuild config and modules/gki-ko/ack-helpers build outputs. Only the
+modules in graphics.load are added to the boot ramdisk for graphics.
+MT6885 Mali is built but its device remains disabled pending power support.
+The clock providers retain LK clocks and do not implement runtime power
+management. The J10 panel currently targets only 60 Hz command mode.
+
+For fault isolation the ramdisk does not autoload mtk_iommu or mediatek-drm.
+After adb root, push the matching out/ko/{mtk_iommu,mediatek-drm}.ko
+to /data/local/tmp and insmod them in that order while recording dmesg.
+On test011 this registered card0 and DSI-1 (1080x2400) but the first
+commit stalled on STREAM_EOF and M4U reported read faults. Registration
+alone does not establish panel output. SurfaceFlinger cannot start without
+a working EGL implementation. Keep a boot backup available for recovery.
+
+test012: both manual insertions succeeded with SELinux enforcing. DSI-1
+was connected and enabled, RDMA0 received interrupts and no repeat of
+the two read faults or STREAM_EOF timeout was observed during sampling.
+SurfaceFlinger still aborts with "no suitable EGLConfig found". No boot
+completion or visible frame confirmed. Boot SHA256
+e45448e4e91a657f046a47c4193b5b68e75c0c79228148b3624b5a1c3e38fd33.

@@ -110,6 +110,17 @@ int main(int argc, char **argv, char **env)
 	note("expdb=%d android handoff\n", fd >= 0);
 	if (fd >= 0)
 		snapshot(fd);
+	FILE *list = fopen("/graphics.load", "r");
+	if (list) {
+		char name[64];
+		while (fscanf(list, "%63s", name) == 1)
+			load(name);
+		fclose(list);
+	}
+	note("drm card0=%d dsi=%d\n", !access("/sys/class/drm/card0", F_OK),
+	     !access("/sys/class/drm/card0-DSI-1", F_OK));
+	if (fd >= 0)
+		snapshot(fd);
 	if (!mounted)
 		umount("/sys");
 	if (fd >= 0) {

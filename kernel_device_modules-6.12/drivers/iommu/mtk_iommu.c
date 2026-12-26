@@ -1747,7 +1747,8 @@ static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
 		 */
 		dom->cfg.coherent_walk =
 			!(data->plat_data->m4u_plat == M4U_MT6853 &&
-			  of_machine_is_compatible("xiaomi,cannon"));
+			  of_machine_is_compatible("xiaomi,cannon")) &&
+			!of_machine_is_compatible("xiaomi,cezanne");
 		pr_info("hyp-mmu type2 enabled, coherent_walk=%u\n",
 			dom->cfg.coherent_walk);
 		register_share_region(data->plat_data);
@@ -1787,6 +1788,8 @@ static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 	if (!dom)
 		return NULL;
 
+	/* ACK queries the minimum granule before the first attach. */
+	dom->domain.pgsize_bitmap = SZ_4K | SZ_64K | SZ_1M | SZ_16M;
 	return &dom->domain;
 }
 
@@ -2093,6 +2096,13 @@ static struct iommu_device *mtk_iommu_probe_device(struct device *dev)
 	if (!data) {
 		dev_info(dev, "Get iommu data fail\n");
 		return ERR_PTR(-ENODEV);
+	}
+
+	/* Only LARB0 and LARB1 are wired to the display bring-up provider. */
+	if (of_device_is_compatible(data->dev->of_node, "mediatek,mt6885-disp-iommu")) {
+		for (i = 0; i < fwspec->num_ids; i++)
+			if (MTK_M4U_TO_LARB(fwspec->ids[i]) > 1)
+				return ERR_PTR(-ENODEV);
 	}
 
 	/*
@@ -4494,6 +4504,7 @@ static const struct of_device_id mtk_iommu_of_ids[] = {
 	{ .compatible = "mediatek,mt6879-disp-iommu", .data = &mt6879_data_disp},
 	{ .compatible = "mediatek,mt6886-apu-iommu0", .data = &mt6886_data_apu0},
 	{ .compatible = "mediatek,mt6886-disp-iommu", .data = &mt6886_data_disp},
+	{ .compatible = "mediatek,mt6885-disp-iommu", .data = &mt6893_data_iommu0},
 	{ .compatible = "mediatek,mt6893-iommu0", .data = &mt6893_data_iommu0},
 	{ .compatible = "mediatek,mt6893-iommu1", .data = &mt6893_data_iommu1},
 	{ .compatible = "mediatek,mt6893-iommu2", .data = &mt6893_data_iommu2},

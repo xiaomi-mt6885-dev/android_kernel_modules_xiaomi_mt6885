@@ -79,6 +79,43 @@ put(p, 'clock-names', 'ref')
 for key, v in [('eye-vrt', 3), ('eye-term', 3), ('pre-emphasis', 2), ('intr', 30), ('discth', 7)]:
     cells(p, 'mediatek,' + key, v)
 
+# Clock and regulator providers are not ready to power the GPU yet.
+put('/mali@13000000', 'status', 'disabled')
+put("/dp_intf@14125000", "status", "disabled")
+cells('/disp_aal@14009000', 'mtk-dre30-support', 0)
+put('/dp_tx@14800000', 'status', 'disabled')
+# MT6885 display-only M4U. The shared Gen3 SMI tables use mt6885/smi_port.h.
+common = '/smi_common@1411f000'
+put(common, 'compatible', 'mediatek,mt6893-smi-common', 'mediatek,smi_common')
+cells(common, 'mediatek,common-id', 0)
+cells(common, 'smi-common')
+put(common, 'clock-names', 'smi_pd', 'mm-comm', 'mm-gals', 'mm-infra', 'mm-iommu')
+for i, larb in enumerate(['/smi_larb0@14118000', '/smi_larb1@14119000']):
+    put(larb, 'compatible', 'mediatek,mt6893-smi-larb', 'mediatek,smi_larb'+str(i), 'mediatek,smi_larb')
+    cells(larb, 'mediatek,smi-supply', 0x71, 0)
+    put(larb, 'clock-names', 'smi_pd')
+m4u = '/m4u@1411a000'
+put(m4u, 'compatible', 'mediatek,mt6885-disp-iommu', 'mediatek,iommu_v0')
+put(m4u, 'clock-names', 'disp-infra-ck', 'bclk', 'power')
+cells(m4u, 'mediatek,larbs', 0x52, 0x53)
+# The old gce@10318000 is a consumer. Only the two mailboxes own MMIO.
+sp.check_call(['fdtput', '-c', dt, '/cmdq-config'])
+cells('/cmdq-config', 'gce-core-num', 2)
+cells('/cmdq-config', 'cmdq-first-err-disable', 0, 0)
+for hwid, node in enumerate(['/gce_mbox@10228000', '/gce_mbox_m@10318000']):
+    # Convert LK's u16 default_tokens. The first panel frame is already
+    # owned by LK; seed STREAM_EOF once on GCE-D, never CONFIG_DIRTY.
+    raw = bytes.fromhex(''.join(x.zfill(2) for x in sp.check_output(
+        ['fdtget', '-t', 'bx', dt, node, 'default_tokens'], text=True).split()))
+    tokens = [v[0] for v in struct.iter_unpack('>H', raw)]
+    if hwid == 0:
+        tokens = sorted(set(tokens + [641]))
+    assert tokens and max(tokens) < 1024
+    encoded = b''.join(struct.pack('>H', v) for v in tokens)
+    put(node, 'default-tokens', *(format(b, 'x') for b in encoded), typ='bx')
+    assert bytes(int(x,16) for x in sp.check_output(['fdtget','-t','bx',dt,node,'default-tokens']).split()) == encoded
+    cells(node, 'gce-hwid', hwid)
+    cells(node, 'error-irq-bug-on', 0)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
@@ -89,6 +126,7 @@ for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (
 for node in [u, m]:
     assert sp.check_output(['fdtget', merged, node, 'status']).strip() == b'okay'
 
+assert sp.check_output(['fdtget', merged, '/mali@13000000', 'status']).strip() == b'disabled'
 blob = dt.read_bytes()
 struct.pack_into('>I', table, 4, len(blob)+64)
 struct.pack_into('>I', table, 32, len(blob))
@@ -101,7 +139,17 @@ for name in fstabs:
 entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
 for name in ['lib', 'lib/modules']:
     entries[name] = entry(0o040755)
-for name in ['mtk_wdt', 'cezanne-early', 'isee', 'rpmb-mtk-core', 'ufs-mt6885', 'phy-mtk-tphy', 'mtu3']:
+graphics = Path(__file__).with_name('graphics.load').read_bytes()
+# Probe DRM from authenticated ADB, after checking clocks.
+late = {b'mtk_iommu', b'mediatek-drm'}
+early = b''.join(n for n in graphics.splitlines(True) if n.strip() not in late)
+entries['graphics.load'] = entry(0o100644, early)
+policy = (src / 'plat_sepolicy.cil').read_bytes()
+assert hashlib.sha256(policy).hexdigest() == '96320f4ed4f982adb0e69cf3e61a92d2677f8fc357123f2f2e3d43daa9aaff45'
+entries['userdebug_plat_sepolicy.cil'] = entry(0o100644, policy)
+entries['force_debuggable'] = entry(0o100644)
+entries['adb_debug.prop'] = entry(0o100644, b'ro.adb.secure=1\nro.debuggable=1\nro.force.debuggable=1\n')
+for name in ['mtk_wdt', 'cezanne-early', 'isee', 'rpmb-mtk-core', 'ufs-mt6885', 'phy-mtk-tphy', 'mtu3'] + graphics.decode().split():
     entries['lib/modules/'+name+'.ko'] = entry(0o100644, (out / 'ko' / (name+'.ko')).read_bytes())
 for name, major, minor in [('kmsg', 1, 11), ('null', 1, 3), ('console', 5, 1)]:
     f, data = entry(0o020600)
@@ -128,7 +176,11 @@ result.extend(bytes((64 << 20) - len(result)))
 check, packed = boot_parts(bytes(result))
 assert packed['kernel'] == kernel and packed['dtb'][64:] == blob
 actual = read_cpio(gzip.decompress(packed['ramdisk']))
-for name in fstabs + ['init', 'cezanne-init']:
+for name in fstabs + ['init', 'cezanne-init', 'graphics.load']:
     assert actual[name][1] == entries[name][1]
-(out / 'test004.img').write_bytes(result)
+order = actual['graphics.load'][1].decode().splitlines()
+assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
+assert set(order) == set(graphics.decode().split()) - {n.decode() for n in late}
+assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
+(out / 'test012.img').write_bytes(result)
 print(check)

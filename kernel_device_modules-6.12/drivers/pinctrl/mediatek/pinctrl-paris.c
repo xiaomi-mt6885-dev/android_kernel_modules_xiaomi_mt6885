@@ -1014,6 +1014,7 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 	struct pinctrl_pin_desc *pins;
 	struct mtk_pinctrl *hw;
 	struct property *prop;
+	bool legacy_banks = false;
 	int err, i;
 
 	hw = devm_kzalloc(&pdev->dev, sizeof(*hw), GFP_KERNEL);
@@ -1029,9 +1030,17 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 	hw->dev = &pdev->dev;
 
 	prop = of_find_property(np, "reg", NULL);
-	if (!prop)
+	if (!prop && of_device_is_compatible(np, "mediatek,mt6885-pinctrl")) {
+		/* Original MT6885 DT uses one phandle per bank, GPIO first. */
+		i = of_count_phandle_with_args(np, "reg_bases", NULL);
+		if (i != 8)
+			return -EINVAL;
+		legacy_banks = true;
+	} else if (prop) {
+		i = prop->length / (sizeof(unsigned int) * 4);
+	} else {
 		return -ENXIO;
-	i = prop->length / (sizeof(unsigned int) * 4);
+	}
 	if (i < 1)
 		return -EINVAL;
 	hw->nbase = i;
@@ -1040,7 +1049,16 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 	if (!hw->base)
 		return -ENOMEM;
 	for (i = 0; i < hw->nbase; i++) {
-		hw->base[i] = of_iomap(np, i);
+		if (legacy_banks) {
+			struct device_node *bank = of_parse_phandle(np, "reg_bases", i);
+
+			if (!bank)
+				return -EINVAL;
+			hw->base[i] = of_iomap(bank, 0);
+			of_node_put(bank);
+		} else {
+			hw->base[i] = of_iomap(np, i);
+		}
 		if (!hw->base[i])
 			return dev_err_probe(dev, -ENOMEM,
 					     "Failed to map pinctrl bank %d\n", i);

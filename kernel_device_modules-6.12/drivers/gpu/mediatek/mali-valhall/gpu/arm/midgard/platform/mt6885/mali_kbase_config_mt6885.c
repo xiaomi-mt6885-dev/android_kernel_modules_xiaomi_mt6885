@@ -4,6 +4,8 @@
  */
 
 #include <linux/ioport.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/device.h>
@@ -66,6 +68,27 @@ static inline void gpu_dvfs_status_reset_footprint(void)
 #endif
 }
 
+#if defined(CONFIG_MTK_GPUFREQ_V2)
+/* MT6885 v1 MFG register sequence, with a bounded idle wait. */
+static int mt6885_mfg_sync(bool idle)
+{
+	struct regmap *mfg = syscon_regmap_lookup_by_compatible("mediatek,g3d_config");
+	unsigned int status;
+	int ret;
+
+	if (IS_ERR(mfg))
+		return PTR_ERR(mfg);
+	if (!idle)
+		return regmap_write(mfg, 0x130, 1);
+	ret = regmap_write(mfg, 0xb4, 1);
+	if (!ret)
+		ret = regmap_write(mfg, 0x170, 3);
+	if (ret)
+		return ret;
+	return regmap_read_poll_timeout(mfg, 0x178, status, status & BIT(2), 5, 10000);
+}
+#endif
+
 static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 {
 #if defined(CONFIG_MTK_GPUFREQ_V2)
@@ -110,7 +133,7 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 
 	/* on,off/ SWCG(BG3D)/ MTCMOS/ BUCK */
 #if defined(CONFIG_MTK_GPUFREQ_V2)
-	if (gpufreq_power_control(POWER_ON) < 0) {
+	if (gpufreq_power_control(GPU_PWR_ON) < 0) {
 		mali_pr_info("@%s: fail to power on\n", __func__);
 		return 0;
 	}
@@ -121,7 +144,8 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_2);
 
 #if defined(CONFIG_MTK_GPUFREQ_V2)
-	gpufreq_set_timestamp();
+	if (mt6885_mfg_sync(false))
+		dev_warn_ratelimited(kbdev->dev, "MFG timestamp unavailable\n");
 #else
 	mt_gpufreq_set_timestamp();
 #endif /* CONFIG_MTK_GPUFREQ_V2 */
@@ -186,7 +210,10 @@ static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
 
 	/* check MFG bus if idle */
 #if defined(CONFIG_MTK_GPUFREQ_V2)
-	gpufreq_check_bus_idle();
+	if (mt6885_mfg_sync(true)) {
+		dev_err_ratelimited(kbdev->dev, "MFG idle not confirmed\n");
+		return;
+	}
 #else
 	mt_gpufreq_check_bus_idle();
 #endif /* CONFIG_MTK_GPUFREQ_V2 */
@@ -195,7 +222,7 @@ static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
 
 	/* on,off/ SWCG(BG3D)/ MTCMOS/ BUCK */
 #if defined(CONFIG_MTK_GPUFREQ_V2)
-	if (gpufreq_power_control(POWER_OFF) < 0) {
+	if (gpufreq_power_control(GPU_PWR_OFF) < 0) {
 		mali_pr_info("@%s: fail to power off\n", __func__);
 		return;
 	}
