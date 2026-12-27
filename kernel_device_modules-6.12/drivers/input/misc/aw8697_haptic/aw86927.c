@@ -144,7 +144,7 @@ static int aw86927_i2c_writes(struct aw86927 *aw86927,
 	return ret;
 }
 
-int aw86927_i2c_reads(struct aw86927 *aw86927, unsigned char reg_addr,
+static int aw86927_i2c_reads(struct aw86927 *aw86927, unsigned char reg_addr,
 		      unsigned char *buf, unsigned int len)
 {
 	int ret;
@@ -1186,7 +1186,7 @@ static int aw86927_haptic_get_lra_resistance(struct aw86927 *aw86927)
 	return 0;
 }
 
-void aw86927_vibrate_params_init(struct aw86927 *aw86927)
+static void aw86927_vibrate_params_init(struct aw86927 *aw86927)
 {
 	unsigned char i = 0;
 	unsigned char reg_val = 0;

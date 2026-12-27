@@ -40,7 +40,8 @@ def remove(node, props):
 put('/', 'compatible', 'xiaomi,cezanne', 'mediatek,mt6885', 'mediatek,MT6885')
 put('/chosen', 'bootargs', 'console=tty0 root=/dev/ram loglevel=7 log_buf_len=4M '
     'printk.devkmsg=on panic=10 clk_ignore_unused pd_ignore_unused '
-    'regulator_ignore_unused fw_devlink=permissive firmware_class.path=/vendor/firmware '
+    'regulator_ignore_unused fw_devlink=permissive '
+    'firmware_class.path=/lib/firmware,/vendor/firmware '
     'ramoops.mem_address=0x4d010000 ramoops.mem_size=0xe0000 ramoops.record_size=0x1000 '
     'ramoops.ftrace_size=0x1000 watchdog.open_timeout=0 ramoops.console_size=0x40000 ramoops.pmsg_size=0x10000')
 put('/toprgu@10007000', 'compatible', 'mediatek,mt6885-wdt', 'mediatek,mt6589-wdt')
@@ -183,12 +184,16 @@ size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
 merged = out / 'merged.dtb'
 sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
+assert sp.check_output(['fdtget', merged,
+                        '/i2c7@11D03000/aw8697_haptic@5a', 'compatible']).strip() == b'awinic,aw8697_haptic'
 assert sp.check_output(['fdtget', merged, '/mt6359_gauge', 'status']).strip() == b'disabled'
 assert sp.check_output(['fdtget', merged, gauge, 'compatible']).strip() == b'mediatek,mt6359p-gauge'
 for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (p, 0x300),
                     (adc, 0x302), (gauge, 0x301), ('/battery', 0x1b6),
                     ('/chosen', 0xf0), (aux, 0x102)]:
     assert int(sp.check_output(['fdtget', '-t', 'x', merged, node, 'phandle']), 16) == value
+assert b'firmware_class.path=/lib/firmware,/vendor/firmware' in sp.check_output(
+    ['fdtget', merged, '/chosen', 'bootargs'])
 for node in [u, m]:
     assert sp.check_output(['fdtget', merged, node, 'status']).strip() == b'okay'
 
@@ -208,6 +213,12 @@ entries['lib'] = entry(0o040755)
 wa = (Path(__file__).resolve().parents[1] / 'cannon/firmware/valhall-1691526.wa').read_bytes()
 assert hashlib.sha256(wa).hexdigest() == '1a52a7f3c7c8b15e13e226d0956091621a83baafd80a3f93debb8271110e5951'
 entries['lib/firmware'] = entry(0o040755)
+aw8697_firmware = (src / 'aw8697_haptic.bin').read_bytes()
+assert hashlib.sha256(aw8697_firmware).hexdigest() == '4e3727631e4ff2afda76ffe7faefeff5bd97a608fe8faa25304a3954a0ebe17a'
+entries['lib/firmware/aw8697_haptic.bin'] = entry(0o100644, aw8697_firmware)
+rtp = (src / 'aw8697_rtp_1.bin').read_bytes()
+assert hashlib.sha256(rtp).hexdigest() == '9a413b131ecf0ccfb02a837ddb33766d8604cc00da7937b79bd363b53c8d7d86'
+entries['lib/firmware/aw8697_rtp_1.bin'] = entry(0o100644, rtp)
 goodix = {
     'goodix_gt9896_cfg_J10.bin': '80917d59e1ee1fb05c1eb66343d5d0a933df9cb5b3817aa735653fc6bac9e75c',
     'goodix_gt9896_fw_J10.bin': '9bb8acf8767232f1bfc455dcc2b6c529c6af40d9a30c7e3edb78518f82cb2798',
@@ -255,11 +266,13 @@ result.extend(bytes((64 << 20) - len(result)))
 check, packed = boot_parts(bytes(result))
 assert packed['kernel'] == kernel and packed['dtb'][64:] == blob
 actual = read_cpio(gzip.decompress(packed['ramdisk']))
-assert list(actual).index('lib') < list(actual).index('lib/firmware') < list(actual).index('lib/firmware/valhall-1691526.wa')
-for name in fstabs + ['init', 'cezanne-init', 'graphics.load', 'lib/firmware/valhall-1691526.wa']:
+assert list(actual).index('lib') < list(actual).index('lib/firmware') < list(actual).index('lib/firmware/aw8697_haptic.bin')
+for name in fstabs + ['init', 'cezanne-init', 'graphics.load', 'lib/firmware/valhall-1691526.wa', 'lib/firmware/aw8697_haptic.bin']:
     assert actual[name][1] == entries[name][1]
 for name in goodix:
     assert actual['lib/firmware/' + name][1] == entries['lib/firmware/' + name][1]
+assert actual['lib/firmware/aw8697_rtp_1.bin'][1] == rtp
+assert actual['lib/firmware/aw8697_haptic.bin'][1] == aw8697_firmware
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
@@ -276,5 +289,5 @@ assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') <
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test044.img').write_bytes(result)
+(out / 'test047.img').write_bytes(result)
 print(check)

@@ -174,3 +174,11 @@ does not establish positive net battery current or SOC calibration.
 Pass callbacks directly to hrtimer_setup for battery polling and Mali JM
 timers, including vinstr and the stack-based GPU reset timeout. Assigning
 the callback after setup triggers the ACK null-function warning.
+
+### test047 — AW8697 haptics
+
+Keep the original Cezanne DTBO. The driver matches awinic,aw8697_haptic
+and uses J10 pinctrl states and vib_* parameters. Copy aw8697_haptic.bin
+and aw8697_rtp_1.bin from /vendor/firmware on the target to ../backups
+before building. The packer checks both digests. Load the RAM waveform
+during probe while first-stage /lib/firmware is available.

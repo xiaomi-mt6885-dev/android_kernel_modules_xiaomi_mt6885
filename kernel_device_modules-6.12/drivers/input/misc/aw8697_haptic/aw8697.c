@@ -246,7 +246,7 @@ static int aw8697_i2c_writes(struct aw8697 *aw8697,
 	return ret;
 }
 
-int aw8697_i2c_reads(struct aw8697 *aw8697, unsigned char reg_addr,
+static int aw8697_i2c_reads(struct aw8697 *aw8697, unsigned char reg_addr,
 		      unsigned char *buf, unsigned int len)
 {
 	int ret;
@@ -2641,61 +2641,63 @@ int aw8697_parse_dt(struct device *dev, struct aw8697 *aw8697,
 	struct qti_hap_effect *effect;
 	int rc = 0, tmp, i = 0, j;
 
-	val = of_property_read_u32(np, "aw8697_vib_mode", &aw8697->info.mode);
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
+
+	val = of_property_read_u32(np, j10 ? "vib_mode" : "aw8697_vib_mode", &aw8697->info.mode);
 	if (val != 0)
 		aw_info("aw8697_vib_mode not found\n");
-	val = of_property_read_u32(np, "aw8697_vib_f0_pre",
+	val = of_property_read_u32(np, j10 ? "vib_f0_pre" : "aw8697_vib_f0_pre",
 				   &aw8697->info.f0_pre);
 	if (val != 0)
 		aw_info("aw8697_vib_f0_pre not found\n");
 	val =
-	    of_property_read_u32(np, "aw8697_vib_f0_cali_percen",
+	    of_property_read_u32(np, j10 ? "vib_f0_cali_percen" : "aw8697_vib_f0_cali_percen",
 				 &aw8697->info.f0_cali_percen);
 	if (val != 0)
 		aw_info("aw8697_vib_f0_cali_percen not found\n");
 	val =
-	    of_property_read_u32(np, "aw8697_vib_cont_drv_lev",
+	    of_property_read_u32(np, j10 ? "vib_cont_drv_lev" : "aw8697_vib_cont_drv_lev",
 				 &aw8697->info.cont_drv_lvl);
 	if (val != 0)
 		aw_info("aw8697_vib_cont_drv_lev not found\n");
 	val =
-	    of_property_read_u32(np, "aw8697_vib_cont_drv_lvl_ov",
+	    of_property_read_u32(np, j10 ? "vib_cont_drv_lvl_ov" : "aw8697_vib_cont_drv_lvl_ov",
 				 &aw8697->info.cont_drv_lvl_ov);
 	if (val != 0)
 		aw_info("aw8697_vib_cont_drv_lvl_ov not found\n");
-	val = of_property_read_u32(np, "aw8697_vib_cont_td",
+	val = of_property_read_u32(np, j10 ? "vib_cont_td" : "aw8697_vib_cont_td",
 				   &aw8697->info.cont_td);
 	if (val != 0)
 		aw_info("aw8697_vib_cont_td not found\n");
 	val =
-	    of_property_read_u32(np, "aw8697_vib_cont_zc_thr",
+	    of_property_read_u32(np, j10 ? "vib_cont_zc_thr" : "aw8697_vib_cont_zc_thr",
 				 &aw8697->info.cont_zc_thr);
 	if (val != 0)
 		aw_info("aw8697_vib_cont_zc_thr not found\n");
 	val =
-	    of_property_read_u32(np, "aw8697_vib_cont_num_brk",
+	    of_property_read_u32(np, j10 ? "vib_cont_num_brk" : "aw8697_vib_cont_num_brk",
 				 &aw8697->info.cont_num_brk);
 	if (val != 0)
 		aw_info("aw8697_vib_cont_num_brk not found\n");
-	val = of_property_read_u32(np, "aw8697_vib_f0_coeff",
+	val = of_property_read_u32(np, j10 ? "vib_f0_coeff" : "aw8697_vib_f0_coeff",
 				   &aw8697->info.f0_coeff);
 	if (val != 0)
 		aw_info("aw8697_vib_f0_coeff not found\n");
 
-	val = of_property_read_u32(np, "aw8697_vib_tset", &aw8697->info.tset);
+	val = of_property_read_u32(np, j10 ? "vib_tset" : "aw8697_vib_tset", &aw8697->info.tset);
 	if (val != 0)
 		aw_info("%s vib_tset not found\n", __func__);
-	val = of_property_read_u32(np, "aw8697_vib_r_spare",
+	val = of_property_read_u32(np, j10 ? "vib_r_spare" : "aw8697_vib_r_spare",
 				   &aw8697->info.r_spare);
 	if (val != 0)
 		aw_info("%s vib_r_spare not found\n", __func__);
-	val = of_property_read_u32_array(np, "aw8697_vib_bstdbg",
+	val = of_property_read_u32_array(np, j10 ? "vib_bstdbg" : "aw8697_vib_bstdbg",
 					 bstdbg, ARRAY_SIZE(bstdbg));
 	if (val != 0)
 		aw_info("%s vib_bstdbg not found\n", __func__);
 	memcpy(aw8697->info.bstdbg, bstdbg, sizeof(bstdbg));
 
-	val = of_property_read_u32_array(np, "aw8697_vib_f0_trace_parameter",
+	val = of_property_read_u32_array(np, j10 ? "vib_f0_trace_parameter" : "aw8697_vib_f0_trace_parameter",
 					 f0_trace_parameter,
 					 ARRAY_SIZE(f0_trace_parameter));
 	if (val != 0)
@@ -2703,7 +2705,7 @@ int aw8697_parse_dt(struct device *dev, struct aw8697 *aw8697,
 	memcpy(aw8697->info.f0_trace_parameter, f0_trace_parameter,
 	       sizeof(f0_trace_parameter));
 	val =
-	    of_property_read_u32_array(np, "aw8697_vib_bemf_config",
+	    of_property_read_u32_array(np, j10 ? "vib_bemf_config" : "aw8697_vib_bemf_config",
 				       bemf_config,
 				       ARRAY_SIZE(bemf_config));
 	if (val != 0)
@@ -2711,24 +2713,24 @@ int aw8697_parse_dt(struct device *dev, struct aw8697 *aw8697,
 	memcpy(aw8697->info.bemf_config, bemf_config, sizeof(bemf_config));
 
 	val =
-	    of_property_read_u32_array(np, "aw8697_vib_trig_config",
+	    of_property_read_u32_array(np, j10 ? "vib_trig_config" : "aw8697_vib_trig_config",
 				       trig_config,
 				       ARRAY_SIZE(trig_config));
 	if (val != 0)
 		aw_info("%s vib_trig_config not found\n", __func__);
 	memcpy(aw8697->info.trig_config, trig_config, sizeof(trig_config));
 	val =
-	    of_property_read_u32(np, "aw8697_vib_bst_vol_default",
+	    of_property_read_u32(np, j10 ? "vib_bst_vol_default" : "aw8697_vib_bst_vol_default",
 				 &aw8697->info.bst_vol_default);
 	if (val != 0)
 		aw_info("%s vib_bst_vol_default not found\n", __func__);
 	val =
-	    of_property_read_u32(np, "aw8697_vib_bst_vol_ram",
+	    of_property_read_u32(np, j10 ? "vib_bst_vol_ram" : "aw8697_vib_bst_vol_ram",
 				 &aw8697->info.bst_vol_ram);
 	if (val != 0)
 		aw_info("%s vib_bst_vol_ram not found\n", __func__);
 	val =
-	    of_property_read_u32(np, "aw8697_vib_bst_vol_rtp",
+	    of_property_read_u32(np, j10 ? "vib_bst_vol_rtp" : "aw8697_vib_bst_vol_rtp",
 				 &aw8697->info.bst_vol_rtp);
 	if (val != 0)
 		aw_info("%s vib_bst_vol_rtp not found\n", __func__);
@@ -4506,8 +4508,8 @@ int aw8697_vibrator_init(struct aw8697 *aw8697)
 		return ret;
 	}
 	g_aw8697 = aw8697;
-	hrtimer_setup(&aw8697->timer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	aw8697->timer.function = aw8697_vibrator_timer_func;
+	hrtimer_setup(&aw8697->timer, aw8697_vibrator_timer_func,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	INIT_WORK(&aw8697->vibrator_work, aw8697_vibrator_work_routine);
 	INIT_WORK(&aw8697->rtp_work, aw8697_rtp_work_routine);
 
@@ -4541,18 +4543,16 @@ int aw8697_haptic_init(struct aw8697 *aw8697)
 	aw8697->haptic_audio.timer_val = 21318;
 	aw8697->f0_cali_status = true;
 
-	hrtimer_setup(&aw8697->haptic_audio.timer, NULL, CLOCK_MONOTONIC,
-		     HRTIMER_MODE_REL);
-	aw8697->haptic_audio.timer.function = aw8697_haptic_audio_timer_func;
+	hrtimer_setup(&aw8697->haptic_audio.timer, aw8697_haptic_audio_timer_func,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	INIT_WORK(&aw8697->haptic_audio.work, aw8697_haptic_audio_work_routine);
 
 	mutex_init(&aw8697->haptic_audio.lock);
 
-	hrtimer_setup(&aw8697->stop_timer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	aw8697->stop_timer.function = qti_hap_stop_timer;
-	hrtimer_setup(&aw8697->hap_disable_timer, NULL, CLOCK_MONOTONIC,
-		     HRTIMER_MODE_REL);
-	aw8697->hap_disable_timer.function = qti_hap_disable_timer;
+	hrtimer_setup(&aw8697->stop_timer, qti_hap_stop_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrtimer_setup(&aw8697->hap_disable_timer, qti_hap_disable_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	/* haptic init */
 	mutex_lock(&aw8697->lock);
@@ -4635,6 +4635,21 @@ int aw8697_ram_init(struct aw8697 *aw8697)
 
 	aw_info("%s enter\n", __func__);
 	INIT_DELAYED_WORK(&aw8697->ram_work, aw8697_ram_work_routine);
+	/* Load from the first-stage ramdisk before Android switches root. */
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		const struct firmware *fw;
+		int ret = request_firmware_direct(&fw, awinic_ram_name, aw8697->dev);
+
+		if (!ret) {
+			aw8697_ram_loaded(fw, aw8697);
+			if (aw8697->ram_init) {
+				dev_info(aw8697->dev, "J10 RAM loaded: %u bytes\n",
+					 aw8697->ram.len);
+				return 0;
+			}
+		}
+		dev_warn(aw8697->dev, "J10 RAM unavailable (%d), retry later\n", ret);
+	}
 	/*schedule_delayed_work(&aw8697->ram_work,
 	 *			msecs_to_jiffies(ram_timer_val));
 	 */

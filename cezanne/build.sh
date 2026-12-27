@@ -43,8 +43,16 @@ make -s -C "$g/common" O="$g/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$o/led" -j6 mo
 for led in gt9896 leds-aw2015 i2c-clock; do
  llvm-strip --strip-debug -o "$o/ko/$led.ko" "$o/led/$led.ko"
 done
+mkdir -p "$o/haptic"
+cp "$v/drivers/input/misc/aw8697_haptic/"*.[ch] "$o/haptic/"
+cat > "$o/haptic/Makefile" <<'KBUILD'
+obj-m += haptic.o
+haptic-objs := aw_haptic.o ringbuffer.o aw8697.o aw86927.o
+KBUILD
+make -s -C "$g/common" O="$g/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$o/haptic" -j8 modules
+llvm-strip --strip-debug -o "$o/ko/haptic.ko" "$o/haptic/haptic.ko"
 while read -r name; do
- [[ "$name" == cez-mfg || "$name" == gt9896 || "$name" == i2c-clock || "$name" == leds-aw2015 || "$name" == pmic-clock || "$name" == cezanne-*-clock || "$name" == cezanne-disp-handoff ]] && continue
+ [[ "$name" == cez-mfg || "$name" == gt9896 || "$name" == i2c-clock || "$name" == leds-aw2015 || "$name" == haptic || "$name" == pmic-clock || "$name" == cezanne-*-clock || "$name" == cezanne-disp-handoff ]] && continue
  file=$(find "$o/vendor" "$g/modules/gki-ko/ack-helpers" -name "$name.ko" -print -quit)
  test -n "$file" || { echo "Run bash cezanne/graphics.sh first: missing $name"; exit 1; }
  llvm-strip --strip-debug -o "$o/ko/$name.ko" "$file"

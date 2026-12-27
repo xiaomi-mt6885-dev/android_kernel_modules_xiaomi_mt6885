@@ -45,6 +45,9 @@
  *
  ******************************************************/
 #ifdef	ENABLE_PIN_CONTROL
+static const char *const j10_states[] = {
+	"aw8697_reset_reset", "aw8697_reset_active", "aw8697_interrupt_active",
+};
 static const char *const pctl_names[] = {
 	"awinic_reset_reset",
 	"awinic_reset_active",
@@ -569,19 +572,23 @@ static int awinic_i2c_probe(struct i2c_client *i2c)
 		return rc;
 	}
 	for (i = 0; i < ARRAY_SIZE(awinic->pinctrl_state); i++) {
-		const char *n = pctl_names[i];
+		const char *n = of_machine_is_compatible("xiaomi,cezanne") ?
+			j10_states[i] : pctl_names[i];
 		struct pinctrl_state *state =
 			pinctrl_lookup_state(awinic->awinic_pinctrl, n);
 		if (!IS_ERR(state)) {
 			aw_info("%s: found pin control %s\n", __func__, n);
 			awinic->pinctrl_state[i] = state;
 			awinic->enable_pin_control = 1;
-			awinic_set_interrupt(awinic);
+
 			continue;
 		}
-		aw_info("%s cannot find '%s'\n", __func__, n);
+		return dev_err_probe(&i2c->dev, PTR_ERR(state), "missing %s\n", n);
 
 	}
+	rc = awinic_set_interrupt(awinic);
+	if (rc)
+		return rc;
 #endif
 	if (!awinic->enable_pin_control) {
 		if (gpio_is_valid(awinic->reset_gpio)) {
@@ -934,6 +941,7 @@ MODULE_DEVICE_TABLE(i2c, awinic_i2c_id);
 
 static const struct of_device_id aw_dt_match[] = {
 	{.compatible = "awinic,awinic_haptic"},
+	{.compatible = "awinic,aw8697_haptic"},
 	{},
 };
 
