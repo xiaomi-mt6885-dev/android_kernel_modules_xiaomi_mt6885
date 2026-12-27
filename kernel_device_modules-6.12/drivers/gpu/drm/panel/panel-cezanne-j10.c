@@ -258,6 +258,9 @@ static int j10_modes(struct drm_panel *panel, struct drm_connector *connector)
 	return 1;
 }
 
+static unsigned int last_brightness;
+module_param(last_brightness, uint, 0444);
+
 static int j10_brightness(void *dsi, dcs_write_gce cb, void *handle, unsigned int level)
 {
 	u8 cmd[] = { 0x51, 0, 0 };
@@ -268,6 +271,7 @@ static int j10_brightness(void *dsi, dcs_write_gce cb, void *handle, unsigned in
 	cmd[1] = level >> 8;
 	cmd[2] = level;
 	cb(dsi, handle, cmd, sizeof(cmd));
+	WRITE_ONCE(last_brightness, level);
 	return 0;
 }
 

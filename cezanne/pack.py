@@ -165,6 +165,8 @@ cells(pmu, 'interrupt-parent', 2)
 cells(pmu, 'interrupts', 24, 2, 24, 0)
 cells(pmu, 'mediatek,ldo-regulators', 0xed)
 cells(pmu, 'mediatek,pmic-regulators', 0xec)
+put('/disp_leds/backlight', 'default-state', 'half')
+cells('/disp_leds/backlight', 'max-hw-brightness', 2047)
 touch = '/i2c0@11015000/gt9896@5d'
 sp.check_call(['fdtput', '-c', dt, touch])
 cells(touch, 'reset-gpios', 2, 20, 0)
@@ -268,9 +270,11 @@ for dep in ('mt6360-core', 'mt6360-regulator', 'mt6360-adc',
             'mt635x-auxadc', 'mt6360_charger', 'mt6359p-battery'):
     assert order.index(dep) < order.index('cez-mfg')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
+assert order.index('leds-mtk') < order.index('mediatek-drm') < order.index('leds-mtk-disp')
+assert sp.check_output(['fdtget', '-t', 'u', merged, '/disp_leds/backlight', 'max-brightness']).strip() == b'2047'
 assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') < order.index('mt6360-adc')
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test043.img').write_bytes(result)
+(out / 'test044.img').write_bytes(result)
 print(check)

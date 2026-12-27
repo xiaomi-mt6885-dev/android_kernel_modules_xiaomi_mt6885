@@ -41,6 +41,7 @@ mtk_panel_ext
 mtk_disp_notify
 panel-cezanne-j10
 mediatek-drm
+leds-mtk-disp
 mtk_gpu_hal
 mtk_gpufreq_wrapper_legacy
 mtk_gpu_qos
