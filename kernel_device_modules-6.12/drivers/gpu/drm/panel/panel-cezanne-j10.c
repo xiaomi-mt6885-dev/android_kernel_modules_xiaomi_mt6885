@@ -11,7 +11,7 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
-/* J10 60 Hz command mode. Keep LK rails enabled during bring-up. */
+/* J10 60/120 Hz command mode. Keep LK rails enabled during bring-up. */
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <drm/drm_mipi_dsi.h>
@@ -27,6 +27,7 @@ struct lcm {
 	struct device *dev;
 	int error;
 	bool awake;
+	bool high_refresh;
 };
 
 #define lcm_dcs_write_seq_static(ctx, ...) do { \
@@ -134,7 +135,10 @@ static int j10_prepare(struct drm_panel *panel)
 	msleep(80);
 
 	/* Frequency Select */
-	lcm_dcs_write_seq_static(ctx, 0x60, 0, 0);
+	if (ctx->high_refresh)
+		lcm_dcs_write_seq_static(ctx, 0x60, 0x10, 0x00);
+	else
+		lcm_dcs_write_seq_static(ctx, 0x60, 0x00, 0x00);
 	/* Dimming Setting*/
 	lcm_dcs_write_seq_static(ctx, 0xF0, 0x5A, 0x5A);
 	lcm_dcs_write_seq_static(ctx, 0xB0, 0x06);
@@ -190,7 +194,10 @@ static int j10_unprepare(struct drm_panel *panel)
 
 
 static const struct drm_display_mode default_mode = {
-	.clock = 163530,
+	/* 4.14 used an explicit vrefresh. Modern DRM calculates it from
+	 * the totals. The DSI link remains at 820 Mbps in both modes.
+	 */
+	.clock = 1150 * 2430 * 60 / 1000,
 	.hdisplay = 1080,
 	.hsync_start = 1080 + 40,
 	.hsync_end = 1080 + 40 + 10,
@@ -253,9 +260,16 @@ static int j10_modes(struct drm_panel *panel, struct drm_connector *connector)
 	drm_mode_set_name(mode);
 	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
 	drm_mode_probed_add(connector, mode);
+	mode = drm_mode_duplicate(connector->dev, &default_mode);
+	if (!mode)
+		return 1;
+	mode->clock *= 2;
+	drm_mode_set_name(mode);
+	mode->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_probed_add(connector, mode);
 	connector->display_info.width_mm = 69;
 	connector->display_info.height_mm = 154;
-	return 1;
+	return 2;
 }
 
 static unsigned int last_brightness;
@@ -275,7 +289,68 @@ static int j10_brightness(void *dsi, dcs_write_gce cb, void *handle, unsigned in
 	return 0;
 }
 
-static struct mtk_panel_funcs ext_funcs = { .set_backlight_cmdq = j10_brightness };
+/* Mode IDs are connector list indices. Do not assume mode 1 is fast. */
+static int j10_refresh(struct drm_connector *conn, unsigned int index)
+{
+	struct drm_display_mode *mode;
+	unsigned int i = 0;
+
+	list_for_each_entry(mode, &conn->modes, head) {
+		if (index == i++)
+			return drm_mode_vrefresh(mode);
+	}
+	return -EINVAL;
+}
+
+static int j10_get_params(struct drm_panel *panel, struct drm_connector *conn,
+			  struct mtk_panel_params **params, unsigned int index)
+{
+	if (index > 1)
+		return -EINVAL;
+	*params = &ext_params;
+	return 0;
+}
+
+static int j10_set_params(struct drm_panel *panel, struct drm_connector *conn,
+			  unsigned int index)
+{
+	/* Both J10 rates use identical DSC and lane parameters. */
+	return index > 1 ? -EINVAL : 0;
+}
+
+static int j10_switch(struct drm_panel *panel, struct drm_connector *conn,
+		      unsigned int from, unsigned int to,
+		      enum MTK_PANEL_MODE_SWITCH_STAGE stage)
+{
+	struct lcm *ctx = container_of(panel, struct lcm, panel);
+	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+	u8 cmd[] = { 0x60, 0x00, 0x00 };
+	int hz;
+	ssize_t ret;
+
+	if (stage != AFTER_DSI_POWERON)
+		return 0;
+	hz = j10_refresh(conn, to);
+	if (hz != 60 && hz != 120)
+		return -EINVAL;
+	cmd[1] = hz == 120 ? 0x10 : 0x00;
+	ret = mipi_dsi_dcs_write_buffer(dsi, cmd, sizeof(cmd));
+	if (ret < 0) {
+		dev_err(ctx->dev, "J10 display: %d Hz switch failed: %zd\n", hz, ret);
+		return ret;
+	}
+	ctx->high_refresh = hz == 120;
+	dev_info_ratelimited(ctx->dev, "J10 display: selected %d Hz (%u -> %u)\n",
+			     hz, from, to);
+	return 0;
+}
+
+static struct mtk_panel_funcs ext_funcs = {
+	.set_backlight_cmdq = j10_brightness,
+	.ext_param_get = j10_get_params,
+	.ext_param_set = j10_set_params,
+	.mode_switch = j10_switch,
+};
 static const struct drm_panel_funcs panel_funcs = {
 	.prepare = j10_prepare,
 	.unprepare = j10_unprepare,
