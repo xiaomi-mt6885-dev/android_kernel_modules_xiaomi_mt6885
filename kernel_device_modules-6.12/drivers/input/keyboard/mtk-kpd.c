@@ -68,7 +68,7 @@ static void kpd_double_key_enable(void __iomem *kp_base, int en)
 {
 	u16 tmp;
 
-	tmp = *(u16 *)KP_SEL;
+	tmp = readw(kp_base + KP_SEL);
 	if (en)
 		writew((u16)(tmp | KPD_DOUBLE_KEY_MASK), kp_base + KP_SEL);
 	else
@@ -139,23 +139,27 @@ static irqreturn_t kpd_irq_handler(int irq, void *dev_id)
 static int kpd_get_dts_info(struct mtk_keypad *keypad,
 				struct device_node *node)
 {
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	int ret;
 
-	ret = of_property_read_u32(node, "mediatek,key-debounce-ms",
+	ret = of_property_read_u32(node, j10 ? "mediatek,kpd-key-debounce" :
+				"mediatek,key-debounce-ms",
 		&keypad->key_debounce);
 	if (ret) {
 		pr_notice("read mediatek,key-debounce-ms error.\n");
 		return ret;
 	}
 
-	ret = of_property_read_u32(node, "mediatek, use-extend-type",
+	ret = of_property_read_u32(node, j10 ? "mediatek,kpd-use-extend-type" :
+				"mediatek, use-extend-type",
 		&keypad->use_extend_type);
 	if (ret) {
 		pr_notice("read mediatek,use-extend-type error.\n");
 		keypad->use_extend_type = 0;
 	}
 
-	ret = of_property_read_u32(node, "mediatek,hw-map-num",
+	ret = of_property_read_u32(node, j10 ? "mediatek,kpd-hw-map-num" :
+				"mediatek,hw-map-num",
 		&keypad->hw_map_num);
 	if (ret) {
 		pr_notice("read mediatek,hw-map-num error.\n");
@@ -168,7 +172,8 @@ static int kpd_get_dts_info(struct mtk_keypad *keypad,
 		return -EINVAL;
 	}
 
-	ret = of_property_read_u32_array(node, "mediatek,hw-init-map",
+	ret = of_property_read_u32_array(node, j10 ? "mediatek,kpd-hw-init-map" :
+				"mediatek,hw-init-map",
 		keypad->hw_init_map, keypad->hw_map_num);
 
 	if (ret) {
@@ -193,7 +198,11 @@ static int kpd_pdrv_probe(struct platform_device *pdev)
 	if (!keypad)
 		return -ENOMEM;
 
-	keypad->clk = devm_clk_get(&pdev->dev, "kpd");
+	/* J10 inherits its keypad clock from the bootloader. */
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		keypad->clk = devm_clk_get_optional(&pdev->dev, "kpd-clk");
+	else
+		keypad->clk = devm_clk_get(&pdev->dev, "kpd");
 	if (IS_ERR(keypad->clk))
 		return PTR_ERR(keypad->clk);
 
@@ -251,7 +260,7 @@ static int kpd_pdrv_probe(struct platform_device *pdev)
 	}
 
 	for (i = 0; i < KPD_NUM_KEYS; i++) {
-		if (keypad->hw_init_map[i])
+		if (keypad->hw_init_map[i] && keypad->hw_init_map[i] <= KEY_MAX)
 			__set_bit(keypad->hw_init_map[i],
 				keypad->input_dev->keybit);
 	}

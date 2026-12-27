@@ -22,6 +22,8 @@ mtk-spmi-pmic
 mt6315-regulator
 mtk-pmic-wrap
 mt6397
+mtk-pmic-keys
+mtk-kpd
 mt6359p-regulator
 mt6359p-battery
 cez-mfg

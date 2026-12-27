@@ -93,6 +93,11 @@ put('/mali@13000000', 'status', 'okay')
 cells('/ged', 'xiaomi,gralloc-extra-only')
 put("/dp_intf@14125000", "status", "okay")
 # MT6397 supplies named IRQ resources only to its MFD children.
+keys = '/pwrap@10026000/mt6359-pmic/keys'
+sp.check_call(['fdtput', '-c', dt, keys, keys + '/power'])
+put(keys, 'compatible', 'mediatek,mt6359p-keys')
+cells(keys + '/power', 'linux,keycodes', 116)
+cells(keys + '/power', 'wakeup-source')
 gauge = '/pwrap@10026000/mt6359-pmic/gauge'
 put('/mt6359_gauge', 'status', 'disabled')
 sp.check_call(['fdtput', '-c', dt, gauge])
@@ -285,9 +290,13 @@ for dep in ('mt6360-core', 'mt6360-regulator', 'mt6360-adc',
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
 assert order.index('leds-mtk') < order.index('mediatek-drm') < order.index('leds-mtk-disp')
 assert sp.check_output(['fdtget', '-t', 'u', merged, '/disp_leds/backlight', 'max-brightness']).strip() == b'2047'
+assert order.index('mt6397') < order.index('mtk-pmic-keys')
+assert b'short power press requested' not in actual['lib/modules/mtk-pmic-keys.ko'][1]
+assert sp.check_output(['fdtget', '-t', 'u', merged, keys + '/power', 'linux,keycodes']).strip() == b'116'
+assert sp.check_output(['fdtget', '-t', 'u', merged, '/kp@10010000', 'mediatek,kpd-hw-init-map']).split()[:2] == [b'115', b'114']
 assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') < order.index('mt6360-adc')
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test047.img').write_bytes(result)
+(out / 'test048.img').write_bytes(result)
 print(check)
