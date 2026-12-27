@@ -1968,6 +1968,14 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 			}
 		}
 
+		/* The boot modeset has no plane to restore after OVL shutdown.
+		 * Wait for userspace to replace the LK layer on J10.
+		 */
+		if (mtk_crtc_waiting_for_boot_plane(crtc)) {
+			pr_info_once("J10 display: deferred idle until first plane\n");
+			DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+			continue;
+		}
 		if (mtk_crtc_is_dc_mode(crtc)
 			|| mtk_crtc->sec_on
 			|| !priv->already_first_config) {

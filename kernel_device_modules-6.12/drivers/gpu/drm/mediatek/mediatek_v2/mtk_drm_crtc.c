@@ -14580,10 +14580,43 @@ struct cmdq_pkt *mtk_crtc_set_dirty_wait(struct mtk_drm_crtc *mtk_crtc)
 	return cmdq_handle;
 }
 
+/* A modeset-only atomic commit turns off the bootloader OVL.  Preserve
+ * panel RAM until a real plane can replace it.  Keep submitting the
+ * configuration packets so their completion callbacks still run.
+ */
+static bool j10_wait_first_plane;
+
+bool mtk_crtc_waiting_for_boot_plane(struct drm_crtc *crtc)
+{
+	return READ_ONCE(j10_wait_first_plane) && !drm_crtc_index(crtc);
+}
+
+static bool j10_empty_handoff(struct drm_crtc *crtc)
+{
+	struct drm_crtc_state *state;
+	u32 fence;
+
+	if (!mtk_crtc_waiting_for_boot_plane(crtc))
+		return false;
+
+	state = crtc->state;
+	if (!state || !state->active || state->plane_mask)
+		return false;
+	/* A real present fence needs a frame-done interrupt. */
+	fence = to_mtk_crtc_state(state)->prop_val[CRTC_PROP_PRES_FENCE_IDX];
+	return (!fence || fence == U32_MAX) &&
+		!to_mtk_crtc_state(state)->prop_val[CRTC_PROP_DOZE_ACTIVE];
+}
+
 void mtk_crtc_set_dirty(struct mtk_drm_crtc *mtk_crtc)
 {
 	struct cmdq_pkt *cmdq_handle;
 	struct mtk_cmdq_cb_data *cb_data;
+
+	if (j10_empty_handoff(&mtk_crtc->base)) {
+		pr_info_once("J10 display: held empty auxiliary trigger\n");
+		return;
+	}
 
 	// Temp code. This flow will only enter by debug command
 	// (CMD mode will enter MML IR by debug command), we don't
@@ -17356,6 +17389,13 @@ void mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 	cmdq_pkt_destroy(cmdq_handle);
 
 	if (mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base)) {
+		if (!drm_crtc_index(crtc) && of_machine_is_compatible("xiaomi,cezanne")) {
+			/* Initial LK configuration itself can still be displayed. */
+			mtk_crtc_set_dirty(mtk_crtc);
+			WRITE_ONCE(j10_wait_first_plane, true);
+			pr_info("J10 display: command mode LK handoff\n");
+			return;
+		}
 		CRTC_MMP_MARK(0, set_dirty, FIRST_ENABLE_DDP_CONFIG, __LINE__);
 		mtk_crtc_set_dirty(mtk_crtc);
 	}
@@ -17572,6 +17612,10 @@ void mtk_drm_crtc_disable(struct drm_crtc *crtc, bool need_wait)
 	if (crtc_id >= MAX_CRTC) {
 		DDPPR_ERR("%s, invalid crtc:%u\n", __func__, crtc_id);
 		return;
+	}
+	if (!crtc_id && READ_ONCE(j10_wait_first_plane)) {
+		WRITE_ONCE(j10_wait_first_plane, false);
+		pr_info("J10 display: disabled before first plane\n");
 	}
 	CRTC_MMP_EVENT_START((int) crtc_id, disable,
 			mtk_crtc->enabled, 0);
@@ -21001,7 +21045,11 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		}
 	} else if (mtk_crtc_is_frame_trigger_mode(crtc) &&
 					mtk_crtc_with_trigger_loop(crtc)) {
-		if (mtk_crtc->skip_frame ||
+		if (!is_from_dal && j10_empty_handoff(crtc) &&
+		    !state->prop_val[CRTC_PROP_OUTPUT_ENABLE]) {
+			pr_info_ratelimited("J10 display: kept LK image on plane-less commit, fence=%llu\n",
+					    (unsigned long long)state->prop_val[CRTC_PROP_PRES_FENCE_IDX]);
+		} else if (mtk_crtc->skip_frame ||
 		    (is_from_dal && (mtk_crtc->is_mml || mtk_crtc->is_mml_dl))) {
 			/* skip trigger when racing with mml */
 		} else if (!mtk_crtc->path_data->is_discrete_path) {
@@ -22640,6 +22688,12 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	ddp_cmdq_cb_blocking(cb_data);
 #endif
 #endif
+
+	if (!index && READ_ONCE(j10_wait_first_plane) && crtc_state->plane_mask) {
+		WRITE_ONCE(j10_wait_first_plane, false);
+		pr_info("J10 display: first plane submitted mask=%x pending=%x\n",
+			crtc_state->plane_mask, pending_planes);
+	}
 
 	/*Msync 2.0*/
 	if (!mtk_crtc_is_frame_trigger_mode(crtc) &&
