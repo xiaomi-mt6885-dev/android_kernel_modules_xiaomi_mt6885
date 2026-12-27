@@ -13,3 +13,9 @@
 +		return cs_dsp_power_up(&dsp->cs_dsp, j10_fw[0], j10_files[0],
 +				       j10_fw[idx], j10_files[idx], wm_adsp_fw_text[dsp->fw]);
 +	}
+--- cs35l41.c
++++ cs35l41.c
+@@ -333,0 +334,3 @@
++	/* J10 vendor audio_device.xml uses the original mixer name. */
++	SOC_SINGLE_TLV("AMP PCM Gain", CS35L41_AMP_GAIN_CTRL, 5, 0x14, 0,
++		       amp_gain_tlv),
