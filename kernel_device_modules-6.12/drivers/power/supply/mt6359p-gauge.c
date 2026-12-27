@@ -3777,14 +3777,15 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	if (!gauge)
 		return -ENOMEM;
 
-	/* PMIC MFD children may probe before mt6397 publishes drvdata. */
-	if (!dev_get_drvdata(pdev->dev.parent)) {
-		dev_info(&pdev->dev, "mt6359 waits for PMIC parent\n");
+	/* Use the parent regmap directly when the MFD child has no drvdata yet. */
+	gauge->chip = (struct mt6397_chip *)dev_get_drvdata(pdev->dev.parent);
+	gauge->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	if (!gauge->regmap && pdev->dev.parent->parent)
+		gauge->regmap = dev_get_regmap(pdev->dev.parent->parent, NULL);
+	if (!gauge->regmap) {
+		dev_info(&pdev->dev, "mt6359 waits for PMIC regmap\n");
 		return -EPROBE_DEFER;
 	}
-	gauge->chip = (struct mt6397_chip *)dev_get_drvdata(
-		pdev->dev.parent);
-	gauge->regmap = gauge->chip->regmap;
 	gauge->regmap_type = REGMAP_TYPE_SPI;
 	dev_set_drvdata(&pdev->dev, gauge);
 	gauge->pdev = pdev;

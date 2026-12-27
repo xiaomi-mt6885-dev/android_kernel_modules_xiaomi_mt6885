@@ -12,7 +12,6 @@ mt6360-regulator
 mt6360-adc
 mt635x-auxadc
 mt6360_charger
-mt6359p-battery
 gt9896
 pmic-clock
 spmi-mtk-pmif
@@ -21,6 +20,7 @@ mt6315-regulator
 mtk-pmic-wrap
 mt6397
 mt6359p-regulator
+mt6359p-battery
 cez-mfg
 mtk-icc-core
 mtk_dramc
