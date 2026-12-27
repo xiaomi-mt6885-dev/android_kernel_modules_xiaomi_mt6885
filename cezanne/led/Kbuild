@@ -1,2 +1,3 @@
 obj-m += leds-aw2015.o
 obj-m += i2c-clock.o
+obj-m += gt9896.o

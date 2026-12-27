@@ -478,6 +478,7 @@ static int mt6360_regulator_probe(struct platform_device *pdev)
 	struct mt6360_regulator_data *mrd;
 	struct regulator_config config = {};
 	struct fwnode_handle *fwnode;
+	bool cezanne = of_machine_is_compatible("xiaomi,cezanne");
 	u32 sdcard_hlact = 1;
 	int i, ret;
 
@@ -494,6 +495,8 @@ static int mt6360_regulator_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	if (cezanne)
+		goto register_touch;
 	fwnode = device_get_named_child_node(pdev->dev.parent, "regulator");
 	if (fwnode && fwnode_property_read_u8_array(fwnode, "pwr-off-seq", mrd->pwr_off_seq,
 						    MT6360_NUMS_OF_PWROFF_CHAN))
@@ -510,6 +513,7 @@ static int mt6360_regulator_probe(struct platform_device *pdev)
 		dev_info(mrd->dev, "%s, sdcard_hlact: %d\n", __func__, sdcard_hlact);
 
 	fwnode_handle_put(fwnode);
+register_touch:
 	config.dev = pdev->dev.parent;
 	config.driver_data = mrd;
 	config.regmap = mrd->regmap;
@@ -518,7 +522,9 @@ static int mt6360_regulator_probe(struct platform_device *pdev)
 		const struct mt6360_regulator_desc *rdesc = mt6360_regulator_descs + i;
 		struct regulator_dev *rdev;
 
-  if (of_machine_is_compatible("xiaomi,cannon")) {
+		if (cezanne && rdesc->desc.id != MT6360_REGULATOR_LDO2)
+			continue;
+  if (cezanne || of_machine_is_compatible("xiaomi,cannon")) {
    config.of_node = cannon_mt6360_profile(pdev->dev.parent, rdesc->desc.name);
    if (!config.of_node)
     return dev_err_probe(&pdev->dev, -EINVAL,
@@ -553,6 +559,8 @@ static void mt6360_regulator_shutdown(struct platform_device *pdev)
 {
 	struct mt6360_regulator_data *mrd = platform_get_drvdata(pdev);
 
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		return;
 	regmap_bulk_write(mrd->regmap, MT6360_REG_BUCK1_SEQOFFDLY,
 			  mrd->pwr_off_seq, MT6360_NUMS_OF_PWROFF_CHAN);
 }

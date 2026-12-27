@@ -7,6 +7,9 @@ pinctrl-mtk-common-v2_debug
 i2c-clock
 i2c-mt65xx
 leds-aw2015
+mt6360-core
+mt6360-regulator
+gt9896
 pmic-clock
 spmi-mtk-pmif
 mtk-spmi-pmic

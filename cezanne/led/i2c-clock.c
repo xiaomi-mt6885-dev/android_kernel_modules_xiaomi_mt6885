@@ -13,6 +13,8 @@ struct bus_gate {
 	struct regmap *map;
 };
 static struct bus_gate gates[] = {
+	{ .node = "mediatek,imp_iic_wrap_n", .name = "cez-i2c5", .id = 1, .bit = 0 },
+	{ .node = "mediatek,imp_iic_wrap_c", .name = "cez-i2c0", .id = 1, .bit = 0 },
 	{ .node = "mediatek,imp_iic_wrap_s", .name = "cez-i2c7", .id = 4, .bit = 3 },
 	{ .node = "mediatek,imp_iic_wrap_e", .name = "cez-i2c9", .id = 2, .bit = 1 },
 	{ .node = "mediatek,infracfg_ao", .name = "cez-apdma", .id = 112 },
@@ -113,5 +115,5 @@ fail:
 	return ret;
 }
 module_init(bus_init);
-MODULE_DESCRIPTION("Cezanne I2C7 and I2C9 boot clocks");
+MODULE_DESCRIPTION("Cezanne I2C0, I2C5, I2C7 and I2C9 boot clocks");
 MODULE_LICENSE("GPL");

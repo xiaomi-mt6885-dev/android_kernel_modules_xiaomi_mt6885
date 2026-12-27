@@ -547,7 +547,8 @@ cannon_mt6360_client(struct i2c_client *pmu, unsigned short address)
  u32 reg;
  int ret;
 
- if (!of_machine_is_compatible("xiaomi,cannon"))
+ if (!of_machine_is_compatible("xiaomi,cannon") &&
+     !of_machine_is_compatible("xiaomi,cezanne"))
   return NULL;
  for_each_available_child_of_node(pmu->adapter->dev.of_node, child) {
   if (of_property_read_u32(child, "reg", &reg) || reg != address)
@@ -572,7 +573,8 @@ static int mt6360_probe(struct i2c_client *client)
 	int i, ret;
 
  if (of_device_is_compatible(client->dev.of_node, "mediatek,subpmic") &&
-     !of_machine_is_compatible("xiaomi,cannon"))
+     !of_machine_is_compatible("xiaomi,cannon") &&
+     !of_machine_is_compatible("xiaomi,cezanne"))
   return -ENODEV;
 	ddata = devm_kzalloc(&client->dev, sizeof(*ddata), GFP_KERNEL);
 	if (!ddata)

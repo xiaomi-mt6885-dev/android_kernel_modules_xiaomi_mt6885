@@ -90,7 +90,7 @@ put('/pwrap@10026000/mt6359-pmic/mt6359regulator/ldo_vsram_others',
 put('/mali@13000000', 'status', 'okay')
 # The fixed 26 MHz MFG bring-up has no OPP provider for full GED.
 cells('/ged', 'xiaomi,gralloc-extra-only')
-put("/dp_intf@14125000", "status", "disabled")
+put("/dp_intf@14125000", "status", "okay")
 cells('/disp_aal@14009000', 'mtk-dre30-support', 0)
 put('/dp_tx@14800000', 'status', 'disabled')
 # MT6885 display-only M4U. The shared Gen3 SMI tables use mt6885/smi_port.h.
@@ -125,12 +125,25 @@ for hwid, node in enumerate(['/gce_mbox@10228000', '/gce_mbox_m@10318000']):
     assert bytes(int(x,16) for x in sp.check_output(['fdtget','-t','bx',dt,node,'default-tokens']).split()) == encoded
     cells(node, 'gce-hwid', hwid)
     cells(node, 'error-irq-bug-on', 0)
-for bus, path in [(7, '/i2c7@11D03000'), (9, '/i2c9@11CB1000')]:
+for bus, path in [(0, '/i2c0@11015000'), (5, '/i2c5@11F00000'), (7, '/i2c7@11D03000'), (9, '/i2c9@11CB1000')]:
     put('/aliases', 'i2c' + str(bus), path)
     put(path, 'compatible', 'mediatek,mt6873-i2c')
     put(path, 'status', 'okay')
     cells(path, 'ch-offset-i2c', 0x100 if bus == 9 else 0)
 
+bus5 = '/i2c5@11F00000'
+remove(bus5, 'mediatek,use-push-pull')
+cells(bus5, 'mediatek,cannon-i2c-frequency', 400000)
+pmu = bus5 + '/subpmic@34'
+sp.check_call(['fdtput', '-c', dt, pmu])
+cells(pmu, 'interrupt-parent', 2)
+cells(pmu, 'interrupts', 24, 2, 24, 0)
+cells(pmu, 'mediatek,ldo-regulators', 0xed)
+cells(pmu, 'mediatek,pmic-regulators', 0xec)
+touch = '/i2c0@11015000/gt9896@5d'
+sp.check_call(['fdtput', '-c', dt, touch])
+cells(touch, 'reset-gpios', 2, 20, 0)
+cells(touch, 'irq-gpios', 2, 21, 0)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
@@ -157,6 +170,14 @@ entries['lib'] = entry(0o040755)
 wa = (Path(__file__).resolve().parents[1] / 'cannon/firmware/valhall-1691526.wa').read_bytes()
 assert hashlib.sha256(wa).hexdigest() == '1a52a7f3c7c8b15e13e226d0956091621a83baafd80a3f93debb8271110e5951'
 entries['lib/firmware'] = entry(0o040755)
+goodix = {
+    'goodix_gt9896_cfg_J10.bin': '80917d59e1ee1fb05c1eb66343d5d0a933df9cb5b3817aa735653fc6bac9e75c',
+    'goodix_gt9896_fw_J10.bin': '9bb8acf8767232f1bfc455dcc2b6c529c6af40d9a30c7e3edb78518f82cb2798',
+}
+for name, digest in goodix.items():
+    data = (src / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == digest
+    entries['lib/firmware/' + name] = entry(0o100644, data)
 entries['lib/firmware/valhall-1691526.wa'] = entry(0o100644, wa)
 entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
 for name in ['lib/modules']:
@@ -168,7 +189,7 @@ policy = (src / 'plat_sepolicy.cil').read_bytes()
 assert hashlib.sha256(policy).hexdigest() == '96320f4ed4f982adb0e69cf3e61a92d2677f8fc357123f2f2e3d43daa9aaff45'
 entries['userdebug_plat_sepolicy.cil'] = entry(0o100644, policy)
 entries['force_debuggable'] = entry(0o100644)
-entries['adb_debug.prop'] = entry(0o100644, b'ro.adb.secure=1\nro.debuggable=1\nro.force.debuggable=1\n')
+entries['adb_debug.prop'] = entry(0o100644, b'ro.adb.secure=1\nro.debuggable=1\nro.force.debuggable=1\nvendor.debug.hwc.blitdev_for_virtual=1\n')
 for name in ['mtk_wdt', 'cezanne-early', 'isee', 'rpmb-mtk-core', 'ufs-mt6885', 'phy-mtk-tphy', 'mtu3'] + graphics.decode().split():
     entries['lib/modules/'+name+'.ko'] = entry(0o100644, (out / 'ko' / (name+'.ko')).read_bytes())
 for name, major, minor in [('kmsg', 1, 11), ('null', 1, 3), ('console', 5, 1)]:
@@ -199,6 +220,8 @@ actual = read_cpio(gzip.decompress(packed['ramdisk']))
 assert list(actual).index('lib') < list(actual).index('lib/firmware') < list(actual).index('lib/firmware/valhall-1691526.wa')
 for name in fstabs + ['init', 'cezanne-init', 'graphics.load', 'lib/firmware/valhall-1691526.wa']:
     assert actual[name][1] == entries[name][1]
+for name in goodix:
+    assert actual['lib/firmware/' + name][1] == entries['lib/firmware/' + name][1]
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
@@ -206,5 +229,5 @@ for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
             'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
     assert order.index(dep) < order.index('ged')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test023.img').write_bytes(result)
+(out / 'test027.img').write_bytes(result)
 print(check)

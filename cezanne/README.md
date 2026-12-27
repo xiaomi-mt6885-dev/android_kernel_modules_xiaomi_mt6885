@@ -131,3 +131,25 @@ in DrmModeCrtc::setReqSize during virtual display creation. SurfaceFlinger
 and system_server restarted and the lock screen returned. Bluetooth HCI
 initialization also failed. Input and battery support remain outstanding.
 Boot SHA256 41c7caa046a4cba1f6883ae4ad9d4a1db041aaf5cec2f56e2a403fac6836c266.
+
+### test027 — J10 touch and virtual displays
+
+Extract the two J10 files from the Cezanne 4.14 source before building
+(run from the modules checkout, with the original tree at ../stock):
+
+```sh
+for part in cfg fw; do
+  name=goodix_gt9896_${part}_J10.bin
+  objcopy -I ihex -O binary "../stock/firmware/$name.ihex" "../backups/$name"
+done
+```
+
+pack.py checks both SHA-256 digests and installs them into /lib/firmware
+in the boot ramdisk. The legacy DT version strings also occur on GT9886
+devices. Use the J10 Yellowstone register table (PID 0x4022, event 0x4180).
+The driver compares versions without rewriting controller flash.
+I2C5 uses 400 kHz open drain for MT6360. Only LDO2 is registered here.
+
+Enable DP_INTF for the three-CRTC layout expected by the MT6885 composer.
+Keep the DP transmitter disabled and select the vendor blit path for virtual
+displays. Check physical composition and screen recording separately.
