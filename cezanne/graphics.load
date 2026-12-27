@@ -33,6 +33,11 @@ snd-soc-wm-adsp
 snd-soc-cs35l41-lib
 snd-soc-cs35l41
 snd-soc-cs35l41-i2c
+mtk-afe-external
+snd-soc-mtk-common
+mtk-sp-spk-amp
+snd-soc-mt6885-afe
+mt6885-mt6359p
 cez-mfg
 mtk-icc-core
 mtk_dramc

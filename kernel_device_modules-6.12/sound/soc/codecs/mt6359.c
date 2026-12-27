@@ -5542,7 +5542,8 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 
 static void mt6359_codec_remove(struct snd_soc_component *cmpnt)
 {
-	snd_soc_component_exit_regmap(cmpnt);
+	/* Borrowed from the parent MFD. Its other children still use it. */
+	cmpnt->regmap = NULL;
 }
 
 static const struct snd_soc_component_driver mt6359_soc_component_driver = {

@@ -29,3 +29,14 @@ for f in "$a"/{cirrus,codecs}/*.ko; do llvm-strip --strip-debug -o "$o/ko/${f##*
 for ko in drivers/nvmem/nvmem-mt635x-efuse sound/soc/codecs/snd-soc-mt6359; do
  llvm-strip --strip-debug -o "$o/ko/${ko##*/}.ko" "$v/$ko.ko"
 done
+soc="$a/sound/soc"
+mkdir -p "$soc/mediatek/mt6885" "$soc/mediatek/common" "$soc/codecs"
+cp kernel_device_modules-6.12/sound/soc/mediatek/mt6885/*.{c,h} "$soc/mediatek/mt6885/"
+cp kernel_device_modules-6.12/sound/soc/mediatek/mt6885/Makefile "$soc/mediatek/mt6885/"
+cp "$v"/sound/soc/mediatek/common/*.h "$soc/mediatek/common/"
+cp "$v"/sound/soc/codecs/*.h "$soc/codecs/"
+echo 'ccflags-y += -I$(DEVICE_MODULES_PATH)/include -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include' >> "$soc/mediatek/mt6885/Makefile"
+build sound/soc/mediatek/mt6885 "$v/Module.symvers"
+for f in "$soc/mediatek/mt6885/"*.ko; do
+ llvm-strip --strip-debug -o "$o/ko/${f##*/}" "$f"
+done

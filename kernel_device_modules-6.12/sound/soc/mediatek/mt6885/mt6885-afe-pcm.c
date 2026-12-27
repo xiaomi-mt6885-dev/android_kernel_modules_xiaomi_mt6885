@@ -26,6 +26,7 @@
 #include "mt6885-afe-common.h"
 #include "mt6885-afe-clk.h"
 #include "mt6885-afe-gpio.h"
+#include "cezanne-audio.h"
 #include "mt6885-interconnection.h"
 #if IS_ENABLED(CONFIG_SND_SOC_MTK_AUDIO_DSP)
 #include "../audio_dsp/mtk-dsp-common.h"
@@ -6119,7 +6120,14 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 		return PTR_ERR(afe->base_addr);
 
 	/* enable clock for regcache get default value from hw */
-	pm_runtime_get_sync(&pdev->dev);
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		ret = cezanne_audio_power(afe);
+		if (ret)
+			goto err_pm_disable;
+	}
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		goto err_pm_disable;
 
 	afe->regmap = devm_regmap_init_mmio(&pdev->dev, afe->base_addr,
 					    &mt6885_afe_regmap_config);

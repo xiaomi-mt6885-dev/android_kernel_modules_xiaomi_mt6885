@@ -779,7 +779,7 @@ int mt6885_init_clock(struct mtk_base_afe *afe)
 	}
 
 	afe_priv->apmixed = syscon_regmap_lookup_by_phandle(afe->dev->of_node,
-							    "apmixedsys");
+							    of_machine_is_compatible("xiaomi,cezanne") ? "apmixed" : "apmixedsys");
 	if (IS_ERR(afe_priv->apmixed)) {
 		dev_err(afe->dev, "%s() Cannot find apmixedsys: %ld\n",
 			__func__, PTR_ERR(afe_priv->apmixed));
@@ -796,7 +796,7 @@ int mt6885_init_clock(struct mtk_base_afe *afe)
 
 	afe_priv->infracfg = syscon_regmap_lookup_by_phandle(
 				afe->dev->of_node,
-				"infracfg");
+				of_machine_is_compatible("xiaomi,cezanne") ? "infracfg_ao" : "infracfg");
 	if (IS_ERR(afe_priv->infracfg)) {
 		dev_err(afe->dev, "%s() Cannot find infracfg: %ld\n",
 			__func__, PTR_ERR(afe_priv->infracfg));

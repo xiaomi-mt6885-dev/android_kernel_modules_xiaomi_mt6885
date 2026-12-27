@@ -214,6 +214,10 @@ for addr, pin, handle in [(0x40, 31, 0x313), (0x41, 113, 0x314)]:
     cells(irq + '/pins', 'bias-pull-up')
     put(amp, 'pinctrl-names', 'default')
     cells(amp, 'pinctrl-0', handle)
+sram = '/audio_sram@11212000'
+cells(sram, 'prefer-mode', 0)
+cells(sram, 'mode-size', 0x12000, 0x18000)
+cells(sram, 'block-size', 0x1000)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
@@ -328,5 +332,5 @@ assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') <
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test050.img').write_bytes(result)
+(out / 'test052.img').write_bytes(result)
 print(check)
