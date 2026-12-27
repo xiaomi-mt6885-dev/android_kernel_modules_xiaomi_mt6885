@@ -229,5 +229,5 @@ for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
             'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
     assert order.index(dep) < order.index('ged')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test027.img').write_bytes(result)
+(out / 'test028.img').write_bytes(result)
 print(check)

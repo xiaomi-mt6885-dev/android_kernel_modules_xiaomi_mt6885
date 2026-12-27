@@ -6,6 +6,36 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 
+/* Boot only, before Mali or other clock consumers are registered. */
+static unsigned int boot_khz;
+module_param(boot_khz, uint, 0444);
+
+static unsigned int mfg_meter(void __iomem *top)
+{
+	u32 dbg, misc, v, count = 0;
+	int i;
+
+	if (readl(top + 0x220))
+		return 0;
+	dbg = readl(top + 0x17c);
+	misc = readl(top + 0x140);
+	/* MT6885 CKGEN 22 = mfg_sel, divider 4, reference 26 MHz. */
+	writel((dbg & 0xffffc0fc) | (22 << 8) | 1, top + 0x17c);
+	writel((misc & 0xffffff) | (3 << 24), top + 0x140);
+	for (i = 0; i < 2; i++) {
+		writel(0x1000, top + 0x220);
+		writel(0x1010, top + 0x220);
+		if (!readl_poll_timeout_atomic(top + 0x220, v, !(v & 0x10), 5, 500))
+			count = readl(top + 0x224) & 0xffff;
+		writel(0, top + 0x220);
+		if (count)
+			break;
+	}
+	writel(dbg, top + 0x17c);
+	writel(misc, top + 0x140);
+	return count * 26000 / 256;
+}
+
 static bool ready;
 module_param(ready, bool, 0444);
 
@@ -110,7 +140,28 @@ static int mfg_probe(struct platform_device *pdev)
 	writel(BIT(15) | GENMASK(9, 8), top + 0x68);
 	writel(BIT(21), top + 4);
 	ret = readl_poll_timeout(top + 0x60, val, !(val & 0x8300), 5, 10000);
-	if (ret || domain_on(spm, 0) || domain_on(spm, 1) || unprotect(infra))
+	if (ret)
+		goto stopped;
+	boot_khz = mfg_meter(top);
+	dev_info(dev, "cez-mfg: reference %u kHz\n", boot_khz);
+	if (boot_khz > 25000 && boot_khz < 27000) {
+		/* Stock clk_sub_parent (82) = MAINPLL / 10, mux index 3. */
+		writel(GENMASK(9, 8), top + 0x64);
+		writel(BIT(21), top + 4);
+		udelay(10);
+		boot_khz = mfg_meter(top);
+		if (boot_khz < 150000 || boot_khz > 300000 ||
+		    (readl(top + 0x60) & 0x8300) != 0x300) {
+			dev_warn(dev, "MFG parking clock %u kHz, reverting\n", boot_khz);
+			writel(GENMASK(9, 8), top + 0x68);
+			writel(BIT(21), top + 4);
+			udelay(10);
+			boot_khz = mfg_meter(top);
+			if (readl(top + 0x60) & 0x8300)
+				goto stopped;
+		}
+	}
+	if (domain_on(spm, 0) || domain_on(spm, 1) || unprotect(infra))
 		goto stopped;
 	writel(BIT(0), cg + 8);
 	if (readl_poll_timeout(cg, val, !(val & 1), 10, 10000))
@@ -124,7 +175,7 @@ static int mfg_probe(struct platform_device *pdev)
 		if ((shaders & stacks[i]) && domain_on(spm, i + 2))
 			goto stopped;
 	ready = true;
-	dev_info(dev, "cez-mfg: ready at 26 MHz\n");
+	dev_info(dev, "cez-mfg: ready at %u kHz\n", boot_khz);
 	return 0;
 stopped:
 	/* Do not drop supplies under a partially powered domain. */
