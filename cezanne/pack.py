@@ -93,6 +93,8 @@ put('/mali@13000000', 'status', 'okay')
 cells('/ged', 'xiaomi,gralloc-extra-only')
 put("/dp_intf@14125000", "status", "okay")
 # MT6397 supplies named IRQ resources only to its MFD children.
+rtc = '/pwrap@10026000/mt6359-pmic/mt6359_rtc'
+put(rtc, 'compatible', 'mediatek,mt6359p-rtc')
 keys = '/pwrap@10026000/mt6359-pmic/keys'
 sp.check_call(['fdtput', '-c', dt, keys, keys + '/power'])
 put(keys, 'compatible', 'mediatek,mt6359p-keys')
@@ -239,6 +241,7 @@ for node in [u, m]:
 assert sp.check_output(['fdtget', merged, '/mali@13000000', 'status']).strip() == b'okay'
 assert sp.check_output(['fdtget', merged, '/ged', 'compatible']).strip() == b'mediatek,ged'
 assert 'xiaomi,gralloc-extra-only' in sp.check_output(['fdtget', '-p', merged, '/ged'], text=True).split()
+assert sp.check_output(['fdtget', merged, rtc, 'compatible']).strip() == b'mediatek,mt6359p-rtc'
 blob = dt.read_bytes()
 struct.pack_into('>I', table, 4, len(blob)+64)
 struct.pack_into('>I', table, 32, len(blob))

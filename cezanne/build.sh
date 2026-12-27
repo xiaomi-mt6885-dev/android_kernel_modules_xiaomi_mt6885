@@ -36,6 +36,7 @@ echo "subdir-ccflags-y += -DCONFIG_MICROTRUST_TEE_SUPPORT_MODULE=1 -DCONFIG_MICR
 make -s -C "$g/common" O="$g/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$o/isee" -j8 modules
 llvm-strip --strip-debug -o "$o/ko/isee.ko" "$o/isee/isee.ko"
 bash cezanne/power.sh
+bash cezanne/rtc.sh
 mkdir -p "$o/led"
 cp cezanne/led/* "$o/led/"
 cp cezanne/gt9896.c "$o/led/"
@@ -52,7 +53,7 @@ KBUILD
 make -s -C "$g/common" O="$g/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 M="$o/haptic" -j8 modules
 llvm-strip --strip-debug -o "$o/ko/haptic.ko" "$o/haptic/haptic.ko"
 while read -r name; do
- case "$name" in cs_dsp|mt6885-mt6359p|snd-soc-mt6885-afe|snd-soc-wm-adsp|snd-soc-cs35l41*) continue;; esac
+ case "$name" in rtc-mt6397|cs_dsp|mt6885-mt6359p|snd-soc-mt6885-afe|snd-soc-wm-adsp|snd-soc-cs35l41*) continue;; esac
  [[ "$name" == cez-mfg || "$name" == gt9896 || "$name" == i2c-clock || "$name" == leds-aw2015 || "$name" == haptic || "$name" == pmic-clock || "$name" == cezanne-*-clock || "$name" == cezanne-disp-handoff ]] && continue
  file=$(find "$o/vendor" "$g/modules/gki-ko/ack-helpers" -name "$name.ko" -print -quit)
  test -n "$file" || { echo "Run bash cezanne/graphics.sh first: missing $name"; exit 1; }
