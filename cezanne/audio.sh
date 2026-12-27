@@ -24,6 +24,9 @@ snd-soc-cs35l41-lib-y := cs35l41-lib.o
 snd-soc-cs35l41-i2c-y := cs35l41-i2c.o
 snd-soc-wm-adsp-y := wm_adsp.o
 KBUILD
+cp cezanne/j10-amp.h "$a/codecs/"
+echo "d3a4c81441127502c7fcc62886753c49cd946211681a78014f2132dd7abd7bfc  $a/codecs/wm_adsp.c" | sha256sum -c -
+patch -s -d "$a/codecs" -p0 < cezanne/j10-amp.patch
 build codecs "$a/cirrus/Module.symvers"
 for f in "$a"/{cirrus,codecs}/*.ko; do llvm-strip --strip-debug -o "$o/ko/${f##*/}" "$f"; done
 for ko in drivers/nvmem/nvmem-mt635x-efuse sound/soc/codecs/snd-soc-mt6359; do

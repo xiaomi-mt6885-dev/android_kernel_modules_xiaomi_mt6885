@@ -1,0 +1,15 @@
+--- wm_adsp.c
++++ wm_adsp.c
+@@ -989,0 +990,2 @@
++#include "j10-amp.h"
++
+@@ -996,0 +999,9 @@
++
++	if (load_firmware && dsp->fw == WM_ADSP_FW_SPK_PROT &&
++	    !strcmp(dsp->part, "cs35l41")) {
++		const char *prefix = dsp->component->name_prefix;
++		int idx = prefix && !strcmp(prefix, "RCV") ? 2 : 1;
++
++		return cs_dsp_power_up(&dsp->cs_dsp, j10_fw[0], j10_files[0],
++				       j10_fw[idx], j10_files[idx], wm_adsp_fw_text[dsp->fw]);
++	}

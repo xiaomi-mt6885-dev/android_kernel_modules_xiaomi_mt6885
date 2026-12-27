@@ -53,6 +53,11 @@ static int cezanne_audio_power(struct mtk_base_afe *afe)
 		goto out;
 	writel(readl(afe->base_addr) & ~BIT(2), afe->base_addr);
 	ret = readl_poll_timeout(afe->base_addr, v, !(v & BIT(2)), 10, 50000);
+	if (!ret) {
+		/* MT6885 AUDIO_TOP_CON1.I2S3_BCLK_SW_CG */
+		writel(readl(afe->base_addr + 4) & ~BIT(6), afe->base_addr + 4);
+		ret = readl_poll_timeout(afe->base_addr + 4, v, !(v & BIT(6)), 10, 50000);
+	}
 out:
 	dev_info(afe->dev, "cezanne AUDIO power result=%d\n", ret);
 	if (top)

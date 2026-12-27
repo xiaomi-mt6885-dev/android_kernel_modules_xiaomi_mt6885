@@ -252,6 +252,15 @@ entries['lib'] = entry(0o040755)
 wa = (Path(__file__).resolve().parents[1] / 'cannon/firmware/valhall-1691526.wa').read_bytes()
 assert hashlib.sha256(wa).hexdigest() == '1a52a7f3c7c8b15e13e226d0956091621a83baafd80a3f93debb8271110e5951'
 entries['lib/firmware'] = entry(0o040755)
+j10_protection = {
+    'cs35l41-dsp1-spk-prot.wmfw': '8a1fe187132681d95efdb3c397f80f252783a9662c9ff50b9874563956c083a7',
+    'cs35l41-dsp1-spk-prot.bin': 'b0cf1e80b7105c20c4a1660a3209493f144d11d457d3cd9963c14af6818d019d',
+    'RCV-cs35l41-dsp1-spk-prot.bin': '693ad5125bdaf2b5b178184fc1cfd95c8adcea241bd0c7e141a8469ce38e15b9',
+}
+for name, digest in j10_protection.items():
+    data = (src / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == digest
+    entries['lib/firmware/' + name] = entry(0o100644, data)
 aw8697_firmware = (src / 'aw8697_haptic.bin').read_bytes()
 assert hashlib.sha256(aw8697_firmware).hexdigest() == '4e3727631e4ff2afda76ffe7faefeff5bd97a608fe8faa25304a3954a0ebe17a'
 entries['lib/firmware/aw8697_haptic.bin'] = entry(0o100644, aw8697_firmware)
@@ -332,5 +341,5 @@ assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') <
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test052.img').write_bytes(result)
+(out / 'test054.img').write_bytes(result)
 print(check)

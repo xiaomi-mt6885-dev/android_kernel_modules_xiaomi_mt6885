@@ -10,6 +10,7 @@
 #include <linux/pm_runtime.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+#include <sound/cs35l41.h>
 
 #include "../common/mtk-afe-platform-driver.h"
 #include "mt6885-afe-common.h"
@@ -142,8 +143,27 @@ static int mt6885_mt6359p_i2s_hw_params(struct snd_pcm_substream *substream,
 	unsigned int mclk_fs = rate * mclk_fs_ratio;
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
-	return snd_soc_dai_set_sysclk(cpu_dai,
-				      0, mclk_fs, SND_SOC_CLOCK_OUT);
+	struct snd_soc_dai *codec;
+	unsigned int bclk = rate * 64; /* I2S3, two 32-bit slots */
+	int i, ret;
+
+	ret = snd_soc_dai_set_sysclk(cpu_dai, 0, mclk_fs, SND_SOC_CLOCK_OUT);
+	if (ret || strcmp(cpu_dai->name, "I2S3"))
+		return ret;
+
+	for_each_rtd_codec_dais(rtd, i, codec) {
+		if (strcmp(codec->name, "cs35l41-pcm"))
+			continue;
+		ret = snd_soc_component_set_sysclk(codec->component,
+				CS35L41_CLKID_SCLK, 0, bclk, SND_SOC_CLOCK_IN);
+		if (ret)
+			return ret;
+		ret = snd_soc_dai_set_sysclk(codec, CS35L41_CLKID_SCLK,
+					     bclk, SND_SOC_CLOCK_IN);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static const struct snd_soc_ops mt6885_mt6359p_i2s_ops = {
