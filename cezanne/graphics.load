@@ -26,6 +26,13 @@ mtk-pmic-keys
 mtk-kpd
 mt6359p-regulator
 mt6359p-battery
+nvmem-mt635x-efuse
+snd-soc-mt6359
+cs_dsp
+snd-soc-wm-adsp
+snd-soc-cs35l41-lib
+snd-soc-cs35l41
+snd-soc-cs35l41-i2c
 cez-mfg
 mtk-icc-core
 mtk_dramc

@@ -184,6 +184,36 @@ cells(adc, '#io-channel-cells', 1)
 cells(adc, 'phandle', 0x302)
 cells('/battery', 'io-channels', 0x302, 3)
 put('/battery', 'io-channel-names', 'vsys')
+# The 4.14 codec was a standalone platform device. In ACK its
+# regmap comes from the MT6359P MFD, beside the calibration provider.
+pmic = '/pwrap@10026000/mt6359-pmic'
+codec = pmic + '/mt6359codec'
+efuse = pmic + '/efuse'
+sp.check_call(['fdtput', '-c', dt, codec, efuse])
+put('/mt6359_snd', 'status', 'disabled')
+put(efuse, 'compatible', 'mediatek,mt6359p-efuse')
+cells(efuse, 'phandle', 0x311)
+put(codec, 'compatible', 'mediatek,mt6359p-sound')
+cells(codec, 'phandle', 0x312)
+cells(codec, '#sound-dai-cells', 1)
+cells(codec, 'io-channels', 0x102, 12)
+put(codec, 'io-channel-names', 'pmic_hpofs_cal')
+cells(codec, 'nvmem', 0x311)
+put(codec, 'nvmem-names', 'pmic-hp-efuse')
+put(pmic + '/mt6359regulator/ldo_vaud18', 'regulator-compatible', 'ldo-vaud18')
+cells(codec, 'vaud18-supply', 0x10a)
+cells('/sound', 'mediatek,audio-codec', 0x312)
+# Open-drain amplifier IRQs must idle high before the I2C driver probes.
+for addr, pin, handle in [(0x40, 31, 0x313), (0x41, 113, 0x314)]:
+    irq = '/pinctrl/j10-amp-irq-%d' % pin
+    amp = '/i2c7@11D03000/cs35l41@%x' % addr
+    sp.check_call(['fdtput', '-p', '-c', dt, irq + '/pins', amp])
+    cells(irq, 'phandle', handle)
+    cells(irq + '/pins', 'pinmux', pin << 8)
+    cells(irq + '/pins', 'input-enable')
+    cells(irq + '/pins', 'bias-pull-up')
+    put(amp, 'pinctrl-names', 'default')
+    cells(amp, 'pinctrl-0', handle)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
@@ -298,5 +328,5 @@ assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') <
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test048.img').write_bytes(result)
+(out / 'test050.img').write_bytes(result)
 print(check)
