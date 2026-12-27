@@ -872,8 +872,8 @@ void battery_manager_thread_hrtimer_init(struct mtk_battery_manager *bm)
 	ktime_t ktime;
 
 	ktime = ktime_set(10, 0);
-	hrtimer_setup(&bm->bm_hrtimer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	bm->bm_hrtimer.function = battery_manager_thread_hrtimer_func;
+	hrtimer_setup(&bm->bm_hrtimer, battery_manager_thread_hrtimer_func,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	hrtimer_start(&bm->bm_hrtimer, ktime, HRTIMER_MODE_REL);
 }
 #endif
@@ -1071,7 +1071,8 @@ static int bm_update_psy_property(struct mtk_battery *gm, enum bm_psy_prop prop)
 	case QMAX_DESIGN:
 		ret_val = gm->fg_table_cust_data.fg_profile[0].q_max * 10;
 		if (IS_ENABLED(CONFIG_CANNON_BRINGUP) &&
-		    of_machine_is_compatible("xiaomi,cannon") && gm->algo.active) {
+		    (of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) && gm->algo.active) {
 			int count = gm->fg_table_cust_data.fg_profile[0].size;
 			u32 design_uah;
 
@@ -1121,7 +1122,8 @@ static int bs_psy_get_property(struct power_supply *psy,
 		/* The legacy manager cache may still say charging on detach.
 		 * MT6360 reads CHRDET_EXT before returning the charger state.
 		 */
-		if (of_machine_is_compatible("xiaomi,cannon")) {
+		if ((of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne"))) {
 			struct power_supply *src = power_supply_get_by_name("mt6360-chg.1.auto");
 
 			if (src) {

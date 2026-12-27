@@ -2578,7 +2578,8 @@ static int initial_set(struct mtk_gauge *gauge,
 	/* Without RTC cells retain the PMIC continuity flag sampled
 	 * before setting it for the next boot.
 	 */
-	if (of_machine_is_compatible("xiaomi,cannon") &&
+	if ((of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) &&
 	    !of_find_property(gauge->pdev->dev.of_node, "nvmem-cells", NULL))
 		gauge->hw_status.is_bat_plugout = !bat_flag;
 
@@ -3777,9 +3778,14 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	if (!gauge)
 		return -ENOMEM;
 
-	/* Use the parent regmap directly when the MFD child has no drvdata yet. */
+	/* PWRAP owns the regmap. The MT6397 MFD publishes it before adding cells. */
 	gauge->chip = (struct mt6397_chip *)dev_get_drvdata(pdev->dev.parent);
-	gauge->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    !of_device_is_compatible(pdev->dev.parent->of_node, "mediatek,mt6359-pmic"))
+		return dev_err_probe(&pdev->dev, -EINVAL, "expected MT6359 MFD parent\n");
+	gauge->regmap = gauge->chip ? gauge->chip->regmap : NULL;
+	if (!gauge->regmap)
+		gauge->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!gauge->regmap && pdev->dev.parent->parent)
 		gauge->regmap = dev_get_regmap(pdev->dev.parent->parent, NULL);
 	if (!gauge->regmap) {

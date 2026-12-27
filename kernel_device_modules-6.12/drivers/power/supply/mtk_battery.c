@@ -1429,7 +1429,8 @@ void fg_custom_init_from_header(struct mtk_battery *gm)
 	}
 
 	/* init battery temperature table */
-	gm->rbat.type = of_machine_is_compatible("xiaomi,cannon") ? 100 : 10;
+	gm->rbat.type = (of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) ? 100 : 10;
 	gm->rbat.rbat_pull_up_r = RBAT_PULL_UP_R;
 	gm->rbat.rbat_pull_up_volt = RBAT_PULL_UP_VOLT;
 	gm->rbat.bif_ntc_r = BIF_NTC_R;
@@ -3163,8 +3164,8 @@ void fg_drv_thread_hrtimer_init(struct mtk_battery *gm)
 	ktime_t ktime;
 
 	ktime = ktime_set(10, 0);
-	hrtimer_setup(&gm->fg_hrtimer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	gm->fg_hrtimer.function = fg_drv_thread_hrtimer_func;
+	hrtimer_setup(&gm->fg_hrtimer, fg_drv_thread_hrtimer_func,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	hrtimer_start(&gm->fg_hrtimer, ktime, HRTIMER_MODE_REL);
 }
 
@@ -3390,7 +3391,8 @@ int battery_init(struct platform_device *pdev)
 	gauge = dev_get_drvdata(&pdev->dev);
 	gm = gauge->gm;
 	gm->fixed_bat_tmp = 0xffff;
-	gm->tmp_table = of_machine_is_compatible("xiaomi,cannon") ?
+	gm->tmp_table = (of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) ?
 		cannon_fg_temp_table : fg_temp_table;
 	gm->log_level = BMLOG_ERROR_LEVEL;
 	gm->sw_iavg_gap = 3000;

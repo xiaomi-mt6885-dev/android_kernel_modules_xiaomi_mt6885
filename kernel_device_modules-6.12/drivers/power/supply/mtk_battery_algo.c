@@ -95,7 +95,8 @@ static bool fg_supply_online(const char *name)
 
 int get_charger_exist(void)
 {
-	if (of_machine_is_compatible("xiaomi,cannon"))
+	if ((of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")))
 		return fg_supply_online("mt6360-chg.1.auto");
 
 	return fg_supply_online("ac") || fg_supply_online("usb");
@@ -1205,7 +1206,8 @@ void fgr_dod_init(struct mtk_battery *gm)
 	 * Zero is an invalid voltage, not an empty cell. Use the live ADC
 	 * sample in that case; retain the existing curve and SOC calculation.
 	 */
-	if (of_machine_is_compatible("xiaomi,cannon") && init_swocv <= 0) {
+	if ((of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) && init_swocv <= 0) {
 		int vbat_mv = 0;
 		int ret = gauge_get_property_control(gm,
 			GAUGE_PROP_BATTERY_VOLTAGE, &vbat_mv, 0);
@@ -1220,7 +1222,8 @@ void fgr_dod_init(struct mtk_battery *gm)
 	/* Cannon has no RTC UI cell. Prefer retained fuel-gauge SOC to
 	 * transient terminal voltage only when the battery stayed fitted.
 	 */
-	if (of_machine_is_compatible("xiaomi,cannon") && !con0_uisoc &&
+	if ((of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) && !con0_uisoc &&
 	    !of_find_property(gm->gauge->pdev->dev.of_node, "nvmem-cells", NULL) &&
 	    !gm->gauge->hw_status.is_bat_plugout &&
 	    con0_soc > 0 && con0_soc <= 100 && init_swocv > 0) {

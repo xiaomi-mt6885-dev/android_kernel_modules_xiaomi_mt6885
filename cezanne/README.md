@@ -153,3 +153,24 @@ I2C5 uses 400 kHz open drain for MT6360. Only LDO2 is registered here.
 Enable DP_INTF for the three-CRTC layout expected by the MT6885 composer.
 Keep the DP transmitter disabled and select the vendor blit path for virtual
 displays. Check physical composition and screen recording separately.
+
+### test041 — MT6359P gauge and MT6360 ADC
+
+The stock root-level gauge lacks the MFD parent and named IRQ resources.
+Keep that node disabled and bind a child under the PWRAP PMIC. Reference
+the existing Cezanne /battery profile for the in-kernel gauge. The MT6359P
+ADC supplies BAT_TEMP, BATADC, VBIF, IMP and IMIX_R. VSYS is channel 3 of
+the separate MT6360 ADC, which needs kfifo_buf and industrialio-triggered-buffer
+from the ACK helpers before probe.
+
+power.sh runs the vendor build before stripping the battery module. The
+packer checks the merged phandles, module order and the extracted battery
+module against the staged binary. For runtime checks compare the battery
+uevent, mtk-gauge/bat_vol_get and dumpsys battery. Charging status alone
+does not establish positive net battery current or SOC calibration.
+
+### test043 — ACK timer callbacks
+
+Pass callbacks directly to hrtimer_setup for battery polling and Mali JM
+timers, including vinstr and the stack-based GPU reset timeout. Assigning
+the callback after setup triggers the ACK null-function warning.

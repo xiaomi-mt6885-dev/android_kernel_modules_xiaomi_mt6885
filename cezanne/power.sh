@@ -10,6 +10,9 @@ cp kernel_device_modules-6.12/drivers/regulator/mt6315-regulator.c "$v/drivers/r
 cp kernel_device_modules-6.12/drivers/mfd/mt6360-core.c "$v/drivers/mfd/"
 cp kernel_device_modules-6.12/drivers/regulator/mt6360-regulator.c "$v/drivers/regulator/"
 cp kernel_device_modules-6.12/drivers/i2c/busses/i2c-mt65xx.c "$v/drivers/i2c/busses/"
+# Use the top-level vendor Kbuild for MT6359 register headers.
+bash cezanne/graphics.sh
+llvm-strip --strip-debug -o "$o/ko/mt6359p-battery.ko" "$v/drivers/power/supply/mt6359p-battery.ko"
 export KCONFIG_EXT_PREFIX="$v/"
 for pair in i2c/busses:i2c-mt65xx spmi:spmi-mtk-pmif mfd:mtk-spmi-pmic regulator:mt6315-regulator mfd:mt6360-core regulator:mt6360-regulator; do
  dir="$v/drivers/${pair%:*}"

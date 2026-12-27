@@ -91,12 +91,31 @@ put('/mali@13000000', 'status', 'okay')
 # The fixed 26 MHz MFG bring-up has no OPP provider for full GED.
 cells('/ged', 'xiaomi,gralloc-extra-only')
 put("/dp_intf@14125000", "status", "okay")
-# Linux 6.18 gauge driver uses the hyphenated binding; stock DT uses an underscore.
-put("/mt6359_gauge", "compatible", "mediatek,mt6359p-gauge")
-put("/mt6359_gauge", "status", "okay")
+# MT6397 supplies named IRQ resources only to its MFD children.
+gauge = '/pwrap@10026000/mt6359-pmic/gauge'
+put('/mt6359_gauge', 'status', 'disabled')
+sp.check_call(['fdtput', '-c', dt, gauge])
+put(gauge, 'compatible', 'mediatek,mt6359p-gauge')
+put(gauge, 'status', 'okay')
+put(gauge, 'gauge_name', 'gauge')
+put(gauge, 'alias_name', 'MT6359')
 put("/pwrap@10026000/mt6359-pmic/mt635x-auxadc", "compatible", "mediatek,mt6359p-auxadc")
-cells("/mt6359_gauge", "io-channels", 0x102, 3, 0x102, 0, 0x102, 1, 0x102, 2, 0x102, 4)
-put("/mt6359_gauge", "io-channel-names", "pmic_battery_temp", "pmic_battery_voltage", "pmic_bif_voltage", "pmic_ptim_voltage", "pmic_ptim_r")
+aux = '/pwrap@10026000/mt6359-pmic/mt635x-auxadc'
+for name, channel in [('imp', 15), ('imix_r', 16)]:
+    sp.check_call(['fdtput', '-c', dt, aux + '/' + name])
+    cells(aux + '/' + name, 'channel', channel)
+cells(aux + '/imp', 'resistance-ratio', 7, 2)
+cells(gauge, 'phandle', 0x301)
+cells(gauge, 'mediatek,battery-profile', 0x1b6)
+cells(gauge, 'bootmode', 0xf0)
+put('/battery', 'compatible', 'mediatek,battery manager')
+cells('/battery', 'gauge1', 0x301)
+cells('/battery', 'bootmode', 0xf0)
+cells('/battery', 'mediatek,kernel-gauge')
+cells('/battery', 'RBAT_PULL_UP_R', 100000)
+cells('/battery', 'RBAT_PULL_UP_VOLT', 2800)
+cells(gauge, "io-channels", 0x102, 3, 0x102, 0, 0x102, 14, 0x102, 15, 0x102, 16)
+put(gauge, "io-channel-names", "pmic_battery_temp", "pmic_battery_voltage", "pmic_bif_voltage", "pmic_ptim_voltage", "pmic_ptim_r")
 cells('/disp_aal@14009000', 'mtk-dre30-support', 0)
 put('/dp_tx@14800000', 'status', 'disabled')
 # MT6885 display-only M4U. The shared Gen3 SMI tables use mt6885/smi_port.h.
@@ -150,12 +169,23 @@ touch = '/i2c0@11015000/gt9896@5d'
 sp.check_call(['fdtput', '-c', dt, touch])
 cells(touch, 'reset-gpios', 2, 20, 0)
 cells(touch, 'irq-gpios', 2, 21, 0)
+adc = pmu + '/adc'
+sp.check_call(['fdtput', '-c', dt, adc])
+put(adc, 'compatible', 'mediatek,mt6360-adc')
+cells(adc, '#io-channel-cells', 1)
+cells(adc, 'phandle', 0x302)
+cells('/battery', 'io-channels', 0x302, 3)
+put('/battery', 'io-channel-names', 'vsys')
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
 merged = out / 'merged.dtb'
 sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
-for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (p, 0x300)]:
+assert sp.check_output(['fdtget', merged, '/mt6359_gauge', 'status']).strip() == b'disabled'
+assert sp.check_output(['fdtget', merged, gauge, 'compatible']).strip() == b'mediatek,mt6359p-gauge'
+for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (p, 0x300),
+                    (adc, 0x302), (gauge, 0x301), ('/battery', 0x1b6),
+                    ('/chosen', 0xf0), (aux, 0x102)]:
     assert int(sp.check_output(['fdtget', '-t', 'x', merged, node, 'phandle']), 16) == value
 for node in [u, m]:
     assert sp.check_output(['fdtget', merged, node, 'status']).strip() == b'okay'
@@ -238,5 +268,9 @@ for dep in ('mt6360-core', 'mt6360-regulator', 'mt6360-adc',
             'mt635x-auxadc', 'mt6360_charger', 'mt6359p-battery'):
     assert order.index(dep) < order.index('cez-mfg')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test038.img').write_bytes(result)
+assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') < order.index('mt6360-adc')
+battery = actual['lib/modules/mt6359p-battery.ko'][1]
+assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
+assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
+(out / 'test043.img').write_bytes(result)
 print(check)
