@@ -6,6 +6,7 @@
  *  Author: Shane Chien <shane.chien@mediatek.com>
  */
 
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/delay.h>
 #include "mt6885-afe-clk.h"
@@ -1572,6 +1573,42 @@ static struct snd_soc_dai_driver mtk_dai_adda_driver[] = {
 	},
 };
 
+/* The J10 boot handoff retains the mux parent. Toggle only its PDN bit
+ * through CLK_CFG_15_SET/CLR and latch with CLK_CFG_UPDATE1.
+ */
+static int j10_audio_h_event(struct snd_soc_dapm_widget *w,
+			     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	bool on = event == SND_SOC_DAPM_PRE_PMU;
+	int ret;
+
+	ret = regmap_write(priv->topckgen, CLK_CFG_15 + (on ? 8 : 4), BIT(7));
+	if (ret)
+		return ret;
+	return regmap_write(priv->topckgen, 0x8, BIT(29));
+}
+
+/* MT6885 audio_clks, active-low gates. Use the AFE regmap lock for
+ * shared AUDIO_TOP_CON registers when the legacy CCF driver is absent.
+ */
+static const struct snd_soc_dapm_widget j10_adda_gates[] = {
+	SND_SOC_DAPM_SUPPLY("top_mux_audio_h", SND_SOC_NOPM, 0, 0,
+			    j10_audio_h_event, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY("aud_dac_clk", AUDIO_TOP_CON0, 25, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_dac_hires_clk", AUDIO_TOP_CON1, 15, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_dac_predis_clk", AUDIO_TOP_CON0, 26, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_3rd_dac_clk", AUDIO_TOP_CON1, 28, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_3rd_dac_hires_clk", AUDIO_TOP_CON1, 31, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_3rd_dac_predis_clk", AUDIO_TOP_CON1, 29, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_adc_clk", AUDIO_TOP_CON0, 24, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_adc_hires_clk", AUDIO_TOP_CON1, 16, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_adda6_adc_clk", AUDIO_TOP_CON1, 20, 1, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("aud_adda6_adc_hires_clk", AUDIO_TOP_CON1, 21, 1, NULL, 0),
+};
+
 int mt6885_dai_adda_register(struct mtk_base_afe *afe)
 {
 	struct mtk_base_afe_dai *dai;
@@ -1593,6 +1630,28 @@ int mt6885_dai_adda_register(struct mtk_base_afe *afe)
 	dai->num_controls = ARRAY_SIZE(mtk_adda_controls);
 	dai->dapm_widgets = mtk_dai_adda_widgets;
 	dai->num_dapm_widgets = ARRAY_SIZE(mtk_dai_adda_widgets);
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    !afe_priv->clk[CLK_TOP_MUX_AUDIO_H]) {
+		struct snd_soc_dapm_widget *widgets;
+		unsigned int i, j;
+
+		widgets = devm_kmemdup(afe->dev, mtk_dai_adda_widgets,
+				       sizeof(mtk_dai_adda_widgets), GFP_KERNEL);
+		if (!widgets)
+			return -ENOMEM;
+		for (i = 0; i < ARRAY_SIZE(j10_adda_gates); i++) {
+			for (j = 0; j < dai->num_dapm_widgets; j++) {
+				if (!strcmp(widgets[j].name, j10_adda_gates[i].name)) {
+					widgets[j] = j10_adda_gates[i];
+					break;
+				}
+			}
+			if (j == dai->num_dapm_widgets)
+				return -EINVAL;
+		}
+		dai->dapm_widgets = widgets;
+		dev_info(afe->dev, "J10 ADDA using local clock gates\n");
+	}
 	dai->dapm_routes = mtk_dai_adda_routes;
 	dai->num_dapm_routes = ARRAY_SIZE(mtk_dai_adda_routes);
 

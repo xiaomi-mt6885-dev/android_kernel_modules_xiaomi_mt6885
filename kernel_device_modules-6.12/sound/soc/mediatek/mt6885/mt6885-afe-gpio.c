@@ -7,6 +7,7 @@
  */
 
 #include <linux/gpio.h>
+#include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 
 #include "mt6885-afe-common.h"
@@ -74,6 +75,22 @@ int mt6885_afe_gpio_init(struct mtk_base_afe *afe)
 	for (i = 0; i < ARRAY_SIZE(aud_gpios); i++) {
 		aud_gpios[i].gpioctrl = pinctrl_lookup_state(aud_pinctrl,
 							     aud_gpios[i].name);
+		/* J10 groups GPIO218 and GPIO219 into a single pin state. */
+		if (IS_ERR(aud_gpios[i].gpioctrl) &&
+		    of_machine_is_compatible("xiaomi,cezanne")) {
+			switch (i) {
+			case MT6885_AFE_GPIO_DAT_MISO0_ON:
+			case MT6885_AFE_GPIO_DAT_MISO1_ON:
+				aud_gpios[i].gpioctrl = pinctrl_lookup_state(
+					aud_pinctrl, "aud_dat_miso_on");
+				break;
+			case MT6885_AFE_GPIO_DAT_MISO0_OFF:
+			case MT6885_AFE_GPIO_DAT_MISO1_OFF:
+				aud_gpios[i].gpioctrl = pinctrl_lookup_state(
+					aud_pinctrl, "aud_dat_miso_off");
+				break;
+			}
+		}
 		if (IS_ERR(aud_gpios[i].gpioctrl)) {
 			ret = PTR_ERR(aud_gpios[i].gpioctrl);
 			dev_err(afe->dev, "%s(), pinctrl_lookup_state %s fail, ret %d\n",
