@@ -9,6 +9,10 @@ i2c-mt65xx
 leds-aw2015
 mt6360-core
 mt6360-regulator
+mt6360-adc
+mt635x-auxadc
+mt6360_charger
+mt6359p-battery
 gt9896
 pmic-clock
 spmi-mtk-pmif

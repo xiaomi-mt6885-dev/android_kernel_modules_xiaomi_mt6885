@@ -91,6 +91,9 @@ put('/mali@13000000', 'status', 'okay')
 # The fixed 26 MHz MFG bring-up has no OPP provider for full GED.
 cells('/ged', 'xiaomi,gralloc-extra-only')
 put("/dp_intf@14125000", "status", "okay")
+# Linux 6.18 gauge driver uses the hyphenated binding; stock DT uses an underscore.
+put("/mt6359_gauge", "compatible", "mediatek,mt6359p-gauge")
+put("/pwrap@10026000/mt6359-pmic/mt635x-auxadc", "compatible", "mediatek,mt6359p-auxadc")
 cells('/disp_aal@14009000', 'mtk-dre30-support', 0)
 put('/dp_tx@14800000', 'status', 'disabled')
 # MT6885 display-only M4U. The shared Gen3 SMI tables use mt6885/smi_port.h.
@@ -228,6 +231,9 @@ assert len(order) == len(set(order))
 for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
             'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
     assert order.index(dep) < order.index('ged')
+for dep in ('mt6360-core', 'mt6360-regulator', 'mt6360-adc',
+            'mt635x-auxadc', 'mt6360_charger', 'mt6359p-battery'):
+    assert order.index(dep) < order.index('cez-mfg')
 assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().split())
-(out / 'test028.img').write_bytes(result)
+(out / 'test033.img').write_bytes(result)
 print(check)
