@@ -1,0 +1,123 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Native MT6885 camera ABI. Use only after a real MAIN identification. */
+#ifndef J10_CAMERA_QUERY_H
+#define J10_CAMERA_QUERY_H
+
+struct j10_request {
+	__u32 index, feature;
+	__u64 payload, aux;
+};
+
+struct j10_driver_info {
+	__u32 id;
+	char name[32];
+	__u32 reserved;
+	__u64 init;
+};
+
+struct j10_mode {
+	__u32 pclk, period, mipi, fps;
+	unsigned char crop[32];
+};
+
+#include "data.h"
+
+#define J10_FEATURE	_IOWR('i', 15, struct j10_request)
+#define J10_GETINFO2	_IOWR('i', 65, struct j10_request)
+#define J10_SET_DRIVER	3107
+#define J10_CROP	3081
+#define J10_FPS		3059
+#define J10_MIPI	3111
+#define J10_PCLK	3129
+#define J10_PERIOD	3130
+
+#ifndef DEVICE_TEST
+static int j10_query_mode(__u32 feature, void __user *buf, __u32 len)
+{
+	const struct j10_mode *m;
+	__u64 args[3] = {};
+	__u64 value;
+
+	switch (feature) {
+	case J10_FPS:
+	case J10_MIPI:
+	case J10_PCLK:
+	case J10_PERIOD:
+		if (len != 16 && len != 24)
+			return -EINVAL;
+		break;
+	case J10_CROP:
+		if (len != 16)
+			return -EINVAL;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (copy_from_user(args, buf, len))
+		return -EFAULT;
+	/* Only these nine modes actually exist on this board. */
+	if (args[0] >= ARRAY_SIZE(j10_modes))
+		return -EOPNOTSUPP;
+	m = &j10_modes[args[0]];
+	switch (feature) {
+	case J10_CROP:
+		return copy_to_user(u64_to_user_ptr(args[1]), m->crop,
+				    sizeof(m->crop)) ? -EFAULT : 0;
+	case J10_FPS:
+		value = m->fps;
+		break;
+	case J10_MIPI:
+		value = m->mipi;
+		break;
+	case J10_PCLK:
+		value = m->pclk;
+		break;
+	case J10_PERIOD:
+		value = m->period;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	/* The 4.14 bridge puts scalar results in slot 1, not through a pointer. */
+	return copy_to_user((__u64 __user *)buf + 1, &value, sizeof(value)) ? -EFAULT : 0;
+}
+
+static int j10_query(unsigned int cmd, void __user *arg, unsigned int id)
+{
+	struct j10_request q;
+	void __user *payload, *aux;
+	__u32 len;
+
+	if (id != IMX682_ID)
+		return -ENODEV;
+	if (cmd != J10_FEATURE && cmd != J10_GETINFO2)
+		return -ENOTTY;
+	if (copy_from_user(&q, arg, sizeof(q)))
+		return -EFAULT;
+	if (q.index)
+		return -ENODEV;
+	payload = u64_to_user_ptr(q.payload);
+	aux = u64_to_user_ptr(q.aux);
+	if (!payload || !aux)
+		return -EFAULT;
+	if (cmd == J10_GETINFO2) {
+		if (copy_to_user(payload, j10_info, sizeof(j10_info)) ||
+		    copy_to_user(aux, j10_resolution, sizeof(j10_resolution)))
+			return -EFAULT;
+		return 0;
+	}
+	if (copy_from_user(&len, aux, sizeof(len)))
+		return -EFAULT;
+	if (q.feature == J10_SET_DRIVER) {
+		const struct j10_driver_info info = {
+			.id = id, .name = "imx682sunny_mipi_raw",
+		};
+
+		if (len != sizeof(info))
+			return -EINVAL;
+		return copy_to_user(payload, &info, sizeof(info)) ? -EFAULT : 0;
+	}
+	return j10_query_mode(q.feature, payload, len);
+}
+#endif
+#endif
