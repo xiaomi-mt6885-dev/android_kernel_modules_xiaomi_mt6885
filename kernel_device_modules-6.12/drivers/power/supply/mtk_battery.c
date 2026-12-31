@@ -4,6 +4,7 @@
  * Author Wy Chuang<wy.chuang@mediatek.com>
  */
 
+#include <linux/ctype.h>
 #include <linux/cdev.h>		/* cdev */
 #include <linux/err.h>	/* IS_ERR, PTR_ERR */
 #include <linux/init.h>		/* For init/exit macros */
@@ -35,8 +36,8 @@
 #endif
 
 
-/* Cannon's 100k NTC calibration from the working MT6853 4.14 source. */
-static struct fg_temp cannon_fg_temp_table[21] = {
+/* J10 shares Cannon's 100k NTC points through 60 C, then continues to 70 C. */
+static struct fg_temp xiaomi_fg_temp_table[] = {
 		{-40, 4251000},
 		{-35, 3005000},
 		{-30, 2149000},
@@ -57,8 +58,43 @@ static struct fg_temp cannon_fg_temp_table[21] = {
 		{45, 40900},
 		{50, 33190},
 		{55, 27090},
-		{60, 22220}
+		{60, 22220},
+		{65, 18320},
+		{70, 15180}
 };
+
+#define CEZANNE_XWD_ID 2
+#define CEZANNE_FG_TABLES 5
+
+/* MT6885 mtk_battery_property.h and the XWD column of mtk_battery_table.h.
+ * These are defaults for legacy DTs. Explicit DT values still take priority.
+ */
+static void cezanne_fg_defaults(struct mtk_battery *gm)
+{
+	static const int qmax[CEZANNE_FG_TABLES] = { 4463, 4383, 4375, 4367, 4344 };
+	static const int qmax_high[CEZANNE_FG_TABLES] = { 4427, 4364, 4341, 4236, 3628 };
+	struct fuel_gauge_custom_data *data = &gm->fg_cust_data;
+	int i;
+
+	data->aging_4_en = 1;
+	data->aging_5_en = 1;
+	data->aging_6_en = 1;
+	data->vbat2_det_voltage2 = 33500;
+	data->vbat2_det_voltage3 = 34500;
+	data->zcv_suspend_time = 3;
+	data->zcv_car_gap_percentage = 1;
+	data->hwocv_oldocv_diff = 300;
+	data->fg_tracking_current = 30000;
+	data->ui_low_limit_en = 1;
+
+	if (gm->battery_id != CEZANNE_XWD_ID)
+		return;
+
+	for (i = 0; i < CEZANNE_FG_TABLES; i++) {
+		gm->fg_table_cust_data.fg_profile[i].q_max = qmax[i];
+		gm->fg_table_cust_data.fg_profile[i].q_max_h_current = qmax_high[i];
+	}
+}
 
 struct mtk_battery *gmb;
 
@@ -631,18 +667,18 @@ int adc_battemp(struct mtk_battery *gm, int res)
 	int i = 0;
 	int res1 = 0, res2 = 0;
 	int tbatt_value = -2000, tmp1 = 0, tmp2 = 0;
-	struct fg_temp *ptable;
+	struct fg_temp *ptable = gm->tmp_table;
+	int last = gm->tmp_table_size - 1;
 
-	ptable = gm->tmp_table;
 	if (res >= ptable[0].TemperatureR) {
-		tbatt_value = -400;
-	} else if (res <= ptable[20].TemperatureR) {
-		tbatt_value = 600;
+		tbatt_value = ptable[0].BatteryTemp * 10;
+	} else if (res <= ptable[last].TemperatureR) {
+		tbatt_value = ptable[last].BatteryTemp * 10;
 	} else {
 		res1 = ptable[0].TemperatureR;
 		tmp1 = ptable[0].BatteryTemp;
 
-		for (i = 0; i <= 20; i++) {
+		for (i = 1; i <= last; i++) {
 			if (res >= ptable[i].TemperatureR) {
 				res2 = ptable[i].TemperatureR;
 				tmp2 = ptable[i].BatteryTemp;
@@ -665,11 +701,14 @@ int adc_battemp(struct mtk_battery *gm, int res)
 	return tbatt_value;
 }
 
-int volttotemp(struct mtk_battery *gm, int dwVolt, int volt_cali)
+/* A valid NTC temperature in tenths of a degree can equal -EHOSTDOWN.
+ * Keep conversion status separate from the measured value.
+ */
+static int volttotemp(struct mtk_battery *gm, int dwVolt, int volt_cali,
+		      int *temperature)
 {
 	long long tres_temp;
 	long long tres;
-	int sbattmp = -100;
 	int vbif28 = gm->rbat.rbat_pull_up_volt;
 	int delta_v;
 	int vbif28_raw = 0;
@@ -678,6 +717,14 @@ int volttotemp(struct mtk_battery *gm, int dwVolt, int volt_cali)
 	tres_temp = (gm->rbat.rbat_pull_up_r * (long long) dwVolt);
 	ret = gauge_get_property(gm, GAUGE_PROP_BIF_VOLTAGE,
 		&vbif28_raw);
+
+	/* J10 measures the divider supply on VBIF28. Reject a bad reference
+	 * or an open divider before abs() can turn it into a plausible reading.
+	 */
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    (ret < 0 || vbif28_raw < 2500 || vbif28_raw > 3000 ||
+	     dwVolt <= 0 || dwVolt >= vbif28_raw + volt_cali))
+		return -EHOSTDOWN;
 
 	if (ret != -ENOTSUPP) {
 		vbif28 = vbif28_raw + volt_cali;
@@ -702,13 +749,13 @@ int volttotemp(struct mtk_battery *gm, int dwVolt, int volt_cali)
 #else
 	tres = tres_temp;
 #endif
-	sbattmp = adc_battemp(gm, (int)tres);
+	*temperature = adc_battemp(gm, (int)tres);
 
 	bm_debug(gm, "[%s] %d %d %d %d\n",
 		__func__,
 		dwVolt, gm->rbat.rbat_pull_up_r,
 		vbif28, volt_cali);
-	return sbattmp;
+	return 0;
 }
 
 int force_get_tbat_internal(struct mtk_battery *gm)
@@ -729,6 +776,12 @@ int force_get_tbat_internal(struct mtk_battery *gm)
 	ret = gauge_get_property(gm, GAUGE_PROP_BATTERY_TEMPERATURE_ADC,
 		&bat_temperature_volt);
 
+	/* MT6359P flags BAT_TEMP below 200 mV as abnormal. A failed
+	 * conversion must not publish the initial 2 mV placeholder.
+	 */
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    (ret < 0 || bat_temperature_volt < 200 || bat_temperature_volt >= 3000))
+		return -EHOSTDOWN;
 	if (ret == -EHOSTDOWN)
 		return ret;
 
@@ -777,10 +830,10 @@ int force_get_tbat_internal(struct mtk_battery *gm)
 				/ 10000);
 		}
 
-		bat_temperature_val =
-			volttotemp(gm,
-			bat_temperature_volt,
-			vol_cali);
+		ret = volttotemp(gm, bat_temperature_volt, vol_cali,
+				 &bat_temperature_val);
+		if (ret < 0)
+			return ret;
 	}
 
 	bm_notice(gm, "[%s] %d,%d,%d,%d,%d,%d r:%d %d %d\n",
@@ -1428,6 +1481,9 @@ void fg_custom_init_from_header(struct mtk_battery *gm)
 				p[j].charge_r.rdc[0] = p[j].resistance;
 	}
 
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		cezanne_fg_defaults(gm);
+
 	/* init battery temperature table */
 	gm->rbat.type = (of_machine_is_compatible("xiaomi,cannon") ||
 	    of_machine_is_compatible("xiaomi,cezanne")) ? 100 : 10;
@@ -1720,11 +1776,57 @@ void reload_battery_zcv_table(
 	}
 }
 
+/* J10 LK passes one of 0 (FMT), 1 (GY) or 2 (XWD). The gauge is a
+ * module, so it cannot register the original built-in __setup handler.
+ */
+static int cezanne_fg_parse_id(const char *args)
+{
+	static const char key[] = "battery_id=";
+
+	while (*args) {
+		args = skip_spaces(args);
+		if (!strncmp(args, key, sizeof(key) - 1)) {
+			const char *id = args + sizeof(key) - 1;
+
+			if (id[0] >= '0' && id[0] <= '0' + CEZANNE_XWD_ID &&
+			    (!id[1] || isspace(id[1])))
+				return id[0] - '0';
+		}
+		while (*args && !isspace(*args))
+			args++;
+	}
+	return -EINVAL;
+}
+
+static int cezanne_fg_battery_id(struct mtk_battery *gm)
+{
+	struct device_node *chosen = of_find_node_by_path("/chosen");
+	const char *args;
+	int id = -EINVAL;
+
+	if (chosen && !of_property_read_string(chosen, "bootargs", &args))
+		id = cezanne_fg_parse_id(args);
+	of_node_put(chosen);
+
+	if (id < 0) {
+		/* Match the original J10 fallback when no vendor is available. */
+		bm_err(gm, "J10: no valid LK battery_id, using XWD profile\n");
+		return CEZANNE_XWD_ID;
+	}
+	bm_err(gm, "J10: LK battery_id=%d\n", id);
+	return id;
+}
+
 void fg_check_bat_type(struct platform_device *dev,
 	struct mtk_battery *gm)
 {
 	int val = 0, bat_dect = 0;
 	struct device_node *np = gm->profile_node;
+
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		gm->battery_id = cezanne_fg_battery_id(gm);
+		return;
+	}
 
 	gm->battery_id = 0;
 
@@ -2196,13 +2298,13 @@ void fg_custom_init_from_dts(struct platform_device *dev,
 	fg_read_dts_val(gm, np, "ACTIVE_TABLE",
 		&(fg_table_cust_data->active_table_number), 1);
 
-#if IS_ENABLED(CONFIG_MTK_ADDITIONAL_BATTERY_TABLE)
-	if (fg_table_cust_data->active_table_number == 0)
-		fg_table_cust_data->active_table_number = 5;
-#else
-	if (fg_table_cust_data->active_table_number == 0)
-		fg_table_cust_data->active_table_number = 4;
-#endif
+	if (fg_table_cust_data->active_table_number == 0) {
+		if (of_machine_is_compatible("xiaomi,cezanne"))
+			fg_table_cust_data->active_table_number = CEZANNE_FG_TABLES;
+		else
+			fg_table_cust_data->active_table_number =
+				IS_ENABLED(CONFIG_MTK_ADDITIONAL_BATTERY_TABLE) ? 5 : 4;
+	}
 
 	bm_err(gm, "fg active table:%d\n",
 		fg_table_cust_data->active_table_number);
@@ -3391,9 +3493,15 @@ int battery_init(struct platform_device *pdev)
 	gauge = dev_get_drvdata(&pdev->dev);
 	gm = gauge->gm;
 	gm->fixed_bat_tmp = 0xffff;
-	gm->tmp_table = (of_machine_is_compatible("xiaomi,cannon") ||
-	    of_machine_is_compatible("xiaomi,cezanne")) ?
-		cannon_fg_temp_table : fg_temp_table;
+	gm->tmp_table = fg_temp_table;
+	gm->tmp_table_size = ARRAY_SIZE(fg_temp_table);
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		gm->tmp_table = xiaomi_fg_temp_table;
+		gm->tmp_table_size = ARRAY_SIZE(xiaomi_fg_temp_table);
+	} else if (of_machine_is_compatible("xiaomi,cannon")) {
+		gm->tmp_table = xiaomi_fg_temp_table;
+		gm->tmp_table_size = 21;
+	}
 	gm->log_level = BMLOG_ERROR_LEVEL;
 	gm->sw_iavg_gap = 3000;
 	gm->in_sleep = false;

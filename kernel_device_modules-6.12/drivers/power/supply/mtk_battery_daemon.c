@@ -4910,19 +4910,18 @@ unsigned int TempConverBattThermistor(struct mtk_battery *gm, int temp)
 	int TMP1 = 0, TMP2 = 0;
 	int i;
 	unsigned int TBatt_R_Value = 0xffff;
-	struct fg_temp *ptable;
-	ptable = gm->tmp_table;
+	struct fg_temp *ptable = gm->tmp_table;
+	int last = gm->tmp_table_size - 1;
 
-
-	if (temp >= ptable[20].BatteryTemp) {
-		TBatt_R_Value = ptable[20].TemperatureR;
+	if (temp >= ptable[last].BatteryTemp) {
+		TBatt_R_Value = ptable[last].TemperatureR;
 	} else if (temp <= ptable[0].BatteryTemp) {
 		TBatt_R_Value = ptable[0].TemperatureR;
 	} else {
 		RES1 = ptable[0].TemperatureR;
 		TMP1 = ptable[0].BatteryTemp;
 
-		for (i = 0; i <= 20; i++) {
+		for (i = 1; i <= last; i++) {
 			if (temp <= ptable[i].BatteryTemp) {
 				RES2 = ptable[i].TemperatureR;
 				TMP2 = ptable[i].BatteryTemp;

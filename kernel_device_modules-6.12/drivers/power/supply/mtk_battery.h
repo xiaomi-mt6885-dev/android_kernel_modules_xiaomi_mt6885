@@ -1370,6 +1370,8 @@ struct mtk_battery {
 
 	struct shutdown_data sd_data;
 	struct shutdown_data rcv_sd_data;
+
+	int tmp_table_size;
 };
 
 struct mtk_battery_manager {

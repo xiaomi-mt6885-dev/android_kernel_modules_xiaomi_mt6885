@@ -1096,6 +1096,38 @@ static int bm_update_psy_property(struct mtk_battery *gm, enum bm_psy_prop prop)
 	return ret_val;
 }
 
+/* CHG_STAT is the buck charger's state. With a USB host the system
+ * load can consume the entire input and draw the rest from the cell.
+ * Keep USB online, but report the direction measured by the fuel gauge.
+ */
+static int j10_battery_status(struct mtk_battery_manager *bm, int *avg)
+{
+	struct power_supply *src = READ_ONCE(bm->bs_data.chg_psy);
+	union power_supply_propval v;
+	struct mtk_battery *gm = bm->gm1;
+	int sample = 0;
+
+	if (IS_ERR_OR_NULL(src) ||
+	    power_supply_get_property(src, POWER_SUPPLY_PROP_STATUS, &v))
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+	if (v.intval != POWER_SUPPLY_STATUS_CHARGING)
+		return v.intval;
+	if (!gm || !gm->is_probe_done || gm->disableGM30 || gm->bat_plug_out ||
+	    gauge_get_property_control(gm, GAUGE_PROP_AVERAGE_CURRENT, &sample, 1) < 0)
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+	*avg = sample;
+	return sample > 0 ? POWER_SUPPLY_STATUS_CHARGING :
+			    POWER_SUPPLY_STATUS_NOT_CHARGING;
+}
+
+/* Qmax is in 0.1 mAh and the gauge reports 0.1 mA. */
+static int j10_seconds_to_full(int soc, int qmax, int avg)
+{
+	if (soc < 0 || soc >= 100 || qmax <= 0 || avg <= 0)
+		return 0;
+	return min_t(s64, div_s64((s64)(100 - soc) * qmax * 36, avg), INT_MAX);
+}
+
 static int bs_psy_get_property(struct power_supply *psy,
 	enum power_supply_property psp,
 	union power_supply_propval *val)
@@ -1119,11 +1151,14 @@ static int bs_psy_get_property(struct power_supply *psy,
 	/* to avoid i2c suspend but query by other module */
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
+		if (of_machine_is_compatible("xiaomi,cezanne")) {
+			val->intval = j10_battery_status(bm, &curr_avg);
+			break;
+		}
 		/* The legacy manager cache may still say charging on detach.
 		 * MT6360 reads CHRDET_EXT before returning the charger state.
 		 */
-		if ((of_machine_is_compatible("xiaomi,cannon") ||
-	    of_machine_is_compatible("xiaomi,cezanne"))) {
+		if (of_machine_is_compatible("xiaomi,cannon")) {
 			struct power_supply *src = power_supply_get_by_name("mt6360-chg.1.auto");
 
 			if (src) {
@@ -1242,6 +1277,19 @@ static int bs_psy_get_property(struct power_supply *psy,
 		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
+		if (of_machine_is_compatible("xiaomi,cezanne")) {
+			struct mtk_battery *gm = bm->gm1;
+
+			/* Never advertise the uninitialised or forced value as
+			 * a valid thermistor reading to the input-current policy.
+			 */
+			if (!gm || !gm->is_probe_done || gm->disableGM30 ||
+			    gm->bat_plug_out || gm->fixed_bat_tmp != 0xffff ||
+			    force_get_tbat_internal(gm) == -EHOSTDOWN)
+				return -ENODATA;
+			val->intval = gm->tbat_precise;
+			break;
+		}
 
 		count = 0;
 		if (bm->gm1 != NULL)
@@ -1262,6 +1310,12 @@ static int bs_psy_get_property(struct power_supply *psy,
 		val->intval = check_cap_level(bs_data->bat_capacity);
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
+		if (of_machine_is_compatible("xiaomi,cezanne")) {
+			if (j10_battery_status(bm, &curr_avg) == POWER_SUPPLY_STATUS_CHARGING)
+				qmax = bm_update_psy_property(bm->gm1, QMAX_DESIGN);
+			val->intval = j10_seconds_to_full(bs_data->bat_capacity, qmax, curr_avg);
+			break;
+		}
 		/* full or unknown must return 0 */
 		ret = check_cap_level(bs_data->bat_capacity);
 		if ((ret == POWER_SUPPLY_CAPACITY_LEVEL_FULL) ||
