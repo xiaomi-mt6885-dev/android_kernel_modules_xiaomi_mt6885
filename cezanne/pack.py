@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
+import argparse
 import gzip
 import hashlib
 from pathlib import Path
@@ -10,7 +11,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cannon'))
 from cezanne_v4 import split
 from pack_boot import entry, write_cpio, read_cpio, boot_parts
 
-g, out, src = map(Path, sys.argv[1:])
+parser = argparse.ArgumentParser()
+parser.add_argument('gki', type=Path)
+parser.add_argument('out', type=Path)
+parser.add_argument('backups', type=Path)
+parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
+args = parser.parse_args()
+g, out, src = args.gki, args.out, args.backups
 stock = (src / 'official.img').read_bytes()
 info, parts = boot_parts(stock)
 assert info['header_version'] == 2 and info['page_size'] == 2048
@@ -284,6 +291,8 @@ entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
 for name in ['lib/modules']:
     entries[name] = entry(0o040755)
 graphics = Path(__file__).with_name('graphics.load').read_bytes()
+if args.hall:
+    graphics = graphics.rstrip() + b'\nj10-akm09970\n'
 # init checks the read-only MFG ready flag before Kbase.
 entries['graphics.load'] = entry(0o100644, graphics)
 for key in ('force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil'):
@@ -325,6 +334,8 @@ assert actual['lib/firmware/aw8697_haptic.bin'][1] == aw8697_firmware
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
+if args.hall:
+    assert order.index('i2c-mt65xx') < order.index('j10-akm09970')
 for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
             'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
     assert order.index(dep) < order.index('ged')
