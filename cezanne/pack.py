@@ -7,6 +7,7 @@ import subprocess as sp
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'cannon'))
+from cezanne_v4 import split
 from pack_boot import entry, write_cpio, read_cpio, boot_parts
 
 g, out, src = map(Path, sys.argv[1:])
@@ -285,11 +286,8 @@ for name in ['lib/modules']:
 graphics = Path(__file__).with_name('graphics.load').read_bytes()
 # init checks the read-only MFG ready flag before Kbase.
 entries['graphics.load'] = entry(0o100644, graphics)
-policy = (src / 'plat_sepolicy.cil').read_bytes()
-assert hashlib.sha256(policy).hexdigest() == '96320f4ed4f982adb0e69cf3e61a92d2677f8fc357123f2f2e3d43daa9aaff45'
-entries['userdebug_plat_sepolicy.cil'] = entry(0o100644, policy)
-entries['force_debuggable'] = entry(0o100644)
-entries['adb_debug.prop'] = entry(0o100644, b'ro.adb.secure=1\nro.debuggable=1\nro.force.debuggable=1\nvendor.debug.hwc.blitdev_for_virtual=1\n')
+for key in ('force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil'):
+    entries.pop(key, None)
 for name in ['mtk_wdt', 'cezanne-early', 'isee', 'rpmb-mtk-core', 'ufs-mt6885', 'phy-mtk-tphy', 'mtu3'] + graphics.decode().split():
     entries['lib/modules/'+name+'.ko'] = entry(0o100644, (out / 'ko' / (name+'.ko')).read_bytes())
 for name, major, minor in [('kmsg', 1, 11), ('null', 1, 3), ('console', 5, 1)]:
@@ -344,5 +342,14 @@ assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') <
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
-(out / 'test054.img').write_bytes(result)
-print(check)
+# Emit both v4 components in a dedicated directory.
+target = out / 'v4-current'
+target.mkdir(exist_ok=True)
+images = split(bytes(result))
+for name, data in images.items():
+    assert len(data) <= 64 << 20
+    tmp = target / (name + '.tmp')
+    tmp.write_bytes(data)
+    assert tmp.read_bytes() == data
+    tmp.replace(target / name)
+    print(name, len(data), hashlib.sha256(data).hexdigest())
