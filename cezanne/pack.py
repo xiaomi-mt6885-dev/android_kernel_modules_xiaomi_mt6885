@@ -24,6 +24,8 @@ parser.add_argument('--fan53870', action='store_true',
                     help='Load the J10 camera regulators on I2C7')
 parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
+parser.add_argument('--btif', action='store_true',
+                    help='Register the J10 BTIF transport and clock without starting the radio')
 parser.add_argument('--scp-supply', action='store_true',
                     help='Expose the dedicated SSHUB request for the sensor hub')
 parser.add_argument('--imx682', action='store_true',
@@ -404,6 +406,8 @@ if args.fan53870:
     graphics = graphics.rstrip() + b'\ncez-fan53870\n'
 if args.conn_clock:
     graphics = graphics.rstrip() + b'\nconn-clock\n'
+if args.btif:
+    graphics = graphics.rstrip() + b'\nj10-btif-clock\nbtif_drv\n'
 modem = []
 if args.modem:
     modem = Path(__file__).with_name('modem.load').read_text().split()
@@ -478,6 +482,10 @@ if args.fan53870:
 if args.conn_clock:
     assert order.count('conn-clock') == 1 and order.index('mt6359p-regulator') < order.index('conn-clock')
     assert actual['lib/modules/conn-clock.ko'][1] == (out / 'ko/conn-clock.ko').read_bytes()
+if args.btif:
+    assert order.index('i2c-clock') < order.index('j10-btif-clock') < order.index('btif_drv')
+    for name in ('j10-btif-clock', 'btif_drv'):
+        assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
 if modem:
     assert order[-len(modem):] == modem
     assert order.index('j10-auxadc') < order.index('ccci_auxadc')

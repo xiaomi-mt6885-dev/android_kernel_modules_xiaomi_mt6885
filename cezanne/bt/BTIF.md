@@ -36,3 +36,9 @@ The independent rebuild passed 23 clock and 89 transport import CRCs
 against both symbol tables. Compared with the tested modules, only the GNU
 build IDs differed. The registration check leaves IRQ delivery, radio power,
 firmware startup, Bluetooth discovery and pairing unverified.
+
+## Test 081
+
+The v4 build includes the clock and transport by default. Both modules
+loaded at boot after i2c-clock. The same registration check passed with
+IRQs 405, 406 and 407. The remaining radio dependencies are unchanged.

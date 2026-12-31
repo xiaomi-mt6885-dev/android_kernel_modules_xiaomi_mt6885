@@ -12,7 +12,8 @@ Omit OUT to create a unique directory under ../out. Relative paths resolve
 from the modules checkout. The final pair is in OUT/v4-current. OUT/v4-base
 is an intermediate build. The script builds the vendor drivers and early
 init, then adds SPI1, the matching Goodix and ISEE drivers, AKM09970, the
-FAN53870 camera supplies, the SCPSYS CONN clock and the modules in modem.load. It leaves personal KernelSU files untouched and
+FAN53870 camera supplies, the SCPSYS CONN clock, [BTIF](bt/BTIF.md) and the
+modules in modem.load. It leaves personal KernelSU files untouched and
 excludes them from the build. It does not flash or test the phone.
 
 ## Local inputs
