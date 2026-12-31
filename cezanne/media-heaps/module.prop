@@ -1,0 +1,6 @@
+id=cezanne_media_heaps
+name=Cezanne MT6885 media heap permissions
+version=1
+versionCode=1
+author=Cezanne kernel project
+description=Grant the system UID and camera group read access to the two J10 multimedia heaps at boot. Requires Cezanne ACK 6.18.
