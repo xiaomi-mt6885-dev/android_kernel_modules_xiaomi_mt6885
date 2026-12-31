@@ -1,0 +1,185 @@
+--- a/hf_manager.c
++++ b/hf_manager.c
+@@ -24,7 +24,8 @@
+ #include <linux/bitmap.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+-#include <uapi/linux/sched/types.h>
++#include <linux/of.h>
++#include <linux/sched/rt.h>
+ #include <linux/sched_clock.h>
+ #include <linux/log2.h>
+ 
+@@ -306,9 +307,8 @@
+ 	clear_bit(HF_MANAGER_IO_READY, &manager->flags);
+ 
+ 	if (device->device_poll == HF_DEVICE_IO_POLLING) {
+-		hrtimer_init(&manager->io_poll_timer,
++		hrtimer_setup(&manager->io_poll_timer, hf_manager_io_poll,
+ 			CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+-		manager->io_poll_timer.function = hf_manager_io_poll;
+ 	} else if (device->device_poll == HF_DEVICE_IO_INTERRUPT) {
+ 		manager->interrupt = hf_manager_io_interrupt;
+ 	}
+@@ -350,6 +350,11 @@
+ 
+ 	return 0;
+ out_err:
++	/* Release only the bits acquired by this registration attempt. */
++	while (i > 0) {
++		--i;
++		clear_bit(device->support_list[i].sensor_type, sensor_list_bitmap);
++	}
+ 	kfree(manager);
+ 	device->manager = NULL;
+ 	return err;
+@@ -366,6 +371,9 @@
+ 		return -EINVAL;
+ 
+ 	device = manager->hf_dev;
++	mutex_lock(&manager->core->device_lock);
++	device->ready = false;
++	mutex_unlock(&manager->core->device_lock);
+ 	for (i = 0; i < device->support_size; ++i) {
+ 		sensor_type = device->support_list[i].sensor_type;
+ 		if (unlikely(sensor_type >= SENSOR_TYPE_SENSOR_MAX)) {
+@@ -388,6 +396,7 @@
+ 	while (test_bit(HF_MANAGER_IO_IN_PROGRESS, &manager->flags))
+ 		cpu_relax();
+ 
++	device->manager = NULL;
+ 	kfree(manager);
+ 	return 0;
+ }
+@@ -967,7 +976,7 @@
+ 		goto err_out;
+ 
+ 	/* record process id and thread id for debug */
+-	strlcpy(client->proc_comm, current->comm, sizeof(client->proc_comm));
++	strscpy(client->proc_comm, current->comm, sizeof(client->proc_comm));
+ 	client->leader_pid = current->group_leader->pid;
+ 	client->pid = current->pid;
+ 	client->core = &hfcore;
+@@ -1290,8 +1299,8 @@
+ 	{
+ 		struct hf_device *device;
+ 
+-		packet.status = true;
+ 		mutex_lock(&client->core->device_lock);
++		packet.status = !list_empty(&client->core->device_list);
+ 		list_for_each_entry(device, &client->core->device_list, list) {
+ 			if (!READ_ONCE(device->ready)) {
+ 				pr_err_ratelimited("Device:%s not ready\n",
+@@ -1407,57 +1416,76 @@
+ 
+ static int hf_manager_proc_open(struct inode *inode, struct file *filp)
+ {
+-	return single_open(filp, hf_manager_proc_show, PDE_DATA(inode));
++	return single_open(filp, hf_manager_proc_show, pde_data(inode));
+ }
+ 
+-static const struct file_operations hf_manager_proc_fops = {
+-	.open           = hf_manager_proc_open,
+-	.release        = single_release,
+-	.read           = seq_read,
+-	.llseek         = seq_lseek,
++static const struct proc_ops hf_manager_proc_fops = {
++	.proc_open = hf_manager_proc_open,
++	.proc_release = single_release,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
+ };
+ 
++static int hf_major;
++static struct class *hf_class;
++static struct task_struct *hf_task;
++static struct proc_dir_entry *hf_proc;
++
+ static int __init hf_manager_init(void)
+ {
+-	int major = -1;
+-	struct class *hf_manager_class;
+ 	struct device *dev;
+-	struct task_struct *task;
+-	struct sched_param param = { .sched_priority = MAX_RT_PRIO / 2 };
++	int ret;
+ 
+-	init_hf_core(&hfcore);
++	if (!of_machine_is_compatible("xiaomi,cezanne"))
++		return -ENODEV;
+ 
+-	major = register_chrdev(0, "hf_manager", &hf_manager_fops);
+-	if (major < 0) {
+-		pr_err("Unable to get major\n");
+-		return major;
+-	}
+-	hf_manager_class = class_create(THIS_MODULE, "hf_manager");
+-	if (IS_ERR(hf_manager_class)) {
+-		pr_err("Failed to create class\n");
+-		return PTR_ERR(hf_manager_class);
++	init_hf_core(&hfcore);
++	hf_task = kthread_run(kthread_worker_fn, &hfcore.kworker, "hf_manager");
++	if (IS_ERR(hf_task))
++		return PTR_ERR(hf_task);
++	sched_set_fifo(hf_task);
++
++	hf_class = class_create("hf_manager");
++	if (IS_ERR(hf_class)) {
++		ret = PTR_ERR(hf_class);
++		goto stop_thread;
++	}
++	hf_major = register_chrdev(0, "hf_manager", &hf_manager_fops);
++	if (hf_major < 0) {
++		ret = hf_major;
++		goto destroy_class;
+ 	}
+-	dev = device_create(hf_manager_class, NULL, MKDEV(major, 0),
+-		NULL, "hf_manager");
++	dev = device_create(hf_class, NULL, MKDEV(hf_major, 0), NULL,
++			    "hf_manager");
+ 	if (IS_ERR(dev)) {
+-		pr_err("Failed to create device\n");
+-		return PTR_ERR(dev);
++		ret = PTR_ERR(dev);
++		goto unregister_chrdev;
+ 	}
++	hf_proc = proc_create_data("hf_manager", 0444, NULL,
++				   &hf_manager_proc_fops, &hfcore);
++	if (!hf_proc)
++		pr_warn("Failed to create proc entry\n");
++	return 0;
+ 
+-	if (!proc_create_data("hf_manager", 0444, NULL,
+-			&hf_manager_proc_fops, &hfcore))
+-		pr_err("Failed to create proc\n");
++unregister_chrdev:
++	unregister_chrdev(hf_major, "hf_manager");
++destroy_class:
++	class_destroy(hf_class);
++stop_thread:
++	kthread_stop(hf_task);
++	return ret;
++}
+ 
+-	task = kthread_run(kthread_worker_fn,
+-			&hfcore.kworker, "hf_manager");
+-	if (IS_ERR(task)) {
+-		pr_err("Failed to create kthread\n");
+-		return PTR_ERR(task);
+-	}
+-	sched_setscheduler(task, SCHED_FIFO, &param);
+-	return 0;
++static void __exit hf_manager_exit(void)
++{
++	proc_remove(hf_proc);
++	device_destroy(hf_class, MKDEV(hf_major, 0));
++	unregister_chrdev(hf_major, "hf_manager");
++	class_destroy(hf_class);
++	kthread_stop(hf_task);
+ }
+-subsys_initcall(hf_manager_init);
++module_init(hf_manager_init);
++module_exit(hf_manager_exit);
+ 
+ MODULE_DESCRIPTION("high frequency manager");
+ MODULE_AUTHOR("Hongxu Zhao <hongxu.zhao@mediatek.com>");

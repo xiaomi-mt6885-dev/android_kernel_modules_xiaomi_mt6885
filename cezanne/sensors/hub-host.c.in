@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* A fake MMIO window, completion and SCP, running the staged transport. */
+#include <assert.h>
+#undef static_assert
+#define static_assert(expr) _Static_assert(expr, #expr)
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint8_t u8;
+typedef uint64_t phys_addr_t;
+#define __packed __attribute__((packed))
+#define __iomem
+#define SZ_1M 0x100000
+#define U32_MAX UINT32_MAX
+#define memcpy_fromio memcpy
+#define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) ((int)(sizeof(a) / sizeof(*(a))))
+#define EXPORT_SYMBOL_GPL(n)
+#define MODULE_LICENSE(...)
+#define MODULE_DESCRIPTION(...)
+#define DEFINE_SPINLOCK(name) DEFINE_MUTEX(name)
+#define DEFINE_MUTEX(name) pthread_mutex_t name = PTHREAD_MUTEX_INITIALIZER
+#define mutex_lock(p) assert(!pthread_mutex_lock(p))
+#define mutex_unlock(p) assert(!pthread_mutex_unlock(p))
+#define spin_lock_irqsave(p, f) do { (f) = 1; mutex_lock(p); } while (0)
+#define spin_unlock_irqrestore(p, f) do { assert((f)); mutex_unlock(p); } while (0)
+#define DECLARE_COMPLETION(name) sem_t name
+#define complete(p) assert(!sem_post(p))
+#define msecs_to_jiffies(ms) (ms)
+static void reinit_completion(sem_t *done)
+{
+	int n;
+	assert(!sem_getvalue(done, &n) && n == 0);
+}
+static int wait_for_completion_timeout(sem_t *, int);
+static unsigned int sleeps;
+static void usleep_range(int lo, int hi)
+{
+	assert(lo == 1000 && hi == 2000);
+	sleeps++;
+}
+static u32 readl(const void *p) { return *(const u32 *)p; }
+static void writel(u32 v, void *p) { *(u32 *)p = v; }
+
+@HUB@
+
+static u32 memory[SZ_1M / 4];
+static struct {
+	u32 base[64];
+	u32 set;
+	u32 clr;
+} bank[5];
+static unsigned int boots, pushes, chre_bytes, wake_count, relax_count;
+static int awake_error, remote_error;
+static enum { REPLY, TIMEOUT, STOP } mode;
+static sem_t waiting;
+static phys_addr_t base_phys = 0x8d04a700;
+phys_addr_t scp_get_reserve_mem_phys(enum scp_reserve_mem_id_t id)
+{
+	assert(id == SENS_MEM_ID);
+	return base_phys;
+}
+phys_addr_t scp_get_reserve_mem_virt(enum scp_reserve_mem_id_t id)
+{
+	assert(id == SENS_MEM_ID);
+	return (uintptr_t)memory;
+}
+phys_addr_t scp_get_reserve_mem_size(enum scp_reserve_mem_id_t id)
+{
+	assert(id == SENS_MEM_ID);
+	return SZ_1M;
+}
+static int wake(void *arg)
+{
+	assert(arg == bank);
+	if (!awake_error)
+		wake_count++;
+	return awake_error;
+}
+static void release(void *arg)
+{
+	assert(arg == bank && wake_count == relax_count + 1);
+	relax_count++;
+}
+static void boot(void *arg) { assert(arg == bank); boots++; }
+static void push(void *arg, u32 wp, u64 stamp, u64 counter)
+{
+	assert(arg == bank && wp <= FIFO_BYTES && !(wp % EVENT_BYTES));
+	assert(stamp == 0xa123456789abcdefULL && counter == 0x876543210ULL);
+	pushes++;
+}
+static void chre(void *arg, const u8 *buf, unsigned int len)
+{
+	assert(arg == bank && len && len <= 112);
+	assert(buf[len - 1] == 0x66);
+	chre_bytes += len;
+}
+static struct j10_scp_link link = {
+	.priv = bank, .awake = wake, .relax = release, .ready = boot,
+	.push = push, .chre = chre,
+};
+static void irq(unsigned int box, int bit)
+{
+	bank[box].clr = 0;
+	assert(j10_scp_hub_irq(box, BIT(bit) | BIT(31)) == BIT(bit));
+	assert(bank[box].clr == BIT(bit));
+}
+static void pool(unsigned int box, u32 id, u32 bytes, const void *data)
+{
+	u32 *frame = bank[box].base + 34;
+	frame[0] = id;
+	frame[1] = bytes;
+	memset(frame + 2, 0x66, 112);
+	if (data)
+		memcpy(frame + 2, data, 48);
+	irq(box, 17);
+}
+static void notify(u8 event, u32 wp, u32 len)
+{
+	union SCP_SENSOR_HUB_DATA msg = {};
+	msg.notify_rsp.action = SENSOR_HUB_NOTIFY;
+	msg.notify_rsp.event = event;
+	msg.notify_rsp.currWp = wp;
+	msg.notify_rsp.scp_timestamp = 0xa123456789abcdefULL;
+	msg.notify_rsp.arch_counter = 0x876543210ULL;
+	pool(2, 3, len, &msg);
+}
+static int wait_for_completion_timeout(sem_t *done, int ms)
+{
+	union SCP_SENSOR_HUB_DATA msg;
+	u32 *tx = bank[2].base;
+	int n;
+
+	assert(ms == 500 && bank[2].set == 1 && tx[0] == 3 && tx[1] == 48);
+	bank[2].set = 0;
+	memcpy(&msg, tx + 2, 48);
+	for (int i = 14; i < 34; i++)
+		assert(!tx[i]);
+	if (mode == TIMEOUT)
+		return 0;
+	if (mode == STOP) {
+		assert(!sem_post(&waiting));
+		assert(!sem_wait(done));
+		return 1;
+	}
+	/* Unrelated sensor, action, sizes, and notifications cannot finish TX. */
+	msg.rsp.sensorType++;
+	pool(2, 3, 48, &msg);
+	msg.rsp.sensorType--;
+	msg.rsp.action++;
+	pool(2, 3, 48, &msg);
+	msg.rsp.action--;
+	pool(2, 3, 47, &msg);
+	pool(2, 3, 49, &msg);
+	notify(SCP_INIT_DONE, 0, 4);
+	assert(!sem_getvalue(done, &n) && !n);
+	msg.rsp.errCode = remote_error;
+	msg.req.data[0] = 0x00abcdef;
+	pool(2, 3, 48, &msg);
+	pool(4, 3, 48, &msg);
+	assert(!sem_getvalue(done, &n) && n == 1);
+	assert(!sem_wait(done));
+	return 1;
+}
+static void *stop_thread(void *arg)
+{
+	assert(!sem_wait(&waiting));
+	j10_scp_hub_stop(arg);
+	return NULL;
+}
+
+int main(void)
+{
+	u8 req[48] = { 1, SENSOR_HUB_GET_DATA };
+	u8 cmd[128];
+	struct data_unit_t events[32];
+	pthread_t worker;
+	int i;
+	assert(!sem_init(&ack, 0, 0) && !sem_init(&waiting, 0, 0));
+	memset(memory, 0xa5, sizeof(memory));
+	assert(j10_scp_hub_start(NULL) == -EINVAL);
+	assert(j10_scp_hub_start(&link) == -EINVAL);
+	for (i = 1; i < 5; i++) {
+		link.mbox[i].base = bank[i].base;
+		link.mbox[i].set = &bank[i].set;
+		link.mbox[i].clr = &bank[i].clr;
+	}
+	assert(j10_scp_hub_configure() == -ENODEV);
+	assert(!j10_scp_hub_irq(1, BIT(20)));
+	assert(j10_scp_hub_read(0, events, 1) == -ENODEV);
+	assert(!j10_scp_hub_start(&link));
+	assert(j10_scp_hub_start(&link) == -EBUSY);
+	assert(!j10_scp_hub_irq(0, ~0U) && !j10_scp_hub_irq(5, ~0U));
+	assert(!j10_scp_hub_irq(2, BIT(16)));
+	bank[1].base[40] = 0x100000;
+	irq(1, 20);
+	notify(SCP_INIT_DONE, 0, 4);
+	assert(!boots && j10_scp_hub_configure() == -ENODEV);
+	bank[1].base[40] = 0x180000;
+	irq(1, 20);
+	irq(1, 20);
+	assert(boots == 1 && mtk_nanohub_ipi_sync(req, sizeof(req)) == -EAGAIN);
+	notify(SCP_DIRECT_PUSH, 44, 48);
+	assert(!pushes && !wake_count);
+	awake_error = -EIO;
+	assert(j10_scp_hub_configure() == -EIO);
+	awake_error = 0;
+	bank[2].set = 1;
+	assert(j10_scp_hub_configure() == -EBUSY && sleeps == 10);
+	bank[2].set = 0;
+	base_phys += 1ULL << 32;
+	assert(j10_scp_hub_configure() == -ERANGE && !bank[2].set);
+	base_phys -= 1ULL << 32;
+	assert(memory[0] == 0xa5a5a5a5);
+	remote_error = -1;
+	assert(j10_scp_hub_configure() == -EREMOTEIO);
+	assert(mtk_nanohub_ipi_sync(req, sizeof(req)) == -EAGAIN);
+	remote_error = 0;
+	assert(!j10_scp_hub_configure());
+	assert(bank[2].base[2] == 0x0400 && bank[2].base[3] == base_phys);
+	assert(bank[2].base[4] == SZ_1M);
+	assert(!memory[0] && !memory[1] && !memory[3] && memory[4] == 0xa5a5a5a5);
+	assert(memory[2] == (SZ_1M - 16) / 44 * 44);
+	assert(j10_scp_hub_configure() == -EALREADY);
+	assert(mtk_nanohub_ipi_sync(NULL, 48) == -EINVAL);
+	assert(mtk_nanohub_ipi_sync(req, 47) == -EINVAL);
+	req[0] = ID_SENSOR_MAX;
+	assert(mtk_nanohub_ipi_sync(req, 48) == -EINVAL);
+	req[0] = 1;
+	req[1] = SENSOR_HUB_SET_CONFIG;
+	assert(mtk_nanohub_ipi_sync(req, 48) == -EOPNOTSUPP);
+	req[1] = SENSOR_HUB_GET_DATA;
+	assert(!mtk_nanohub_ipi_sync(req, 48) && req[4] == 0xef);
+	notify(SCP_DIRECT_PUSH, 44, 31);
+	notify(SCP_DIRECT_PUSH, 45, 48);
+	notify(SCP_FIFO_FULL, FIFO_BYTES + 44, 48);
+	assert(!pushes);
+	notify(SCP_DIRECT_PUSH, 44, 32);
+	notify(SCP_FIFO_FULL, FIFO_BYTES, 48);
+	assert(pushes == 2);
+	assert(j10_scp_hub_read(1, events, 1) == -EINVAL);
+	assert(j10_scp_hub_read(FIFO_BYTES + 44, events, 1) == -EINVAL);
+	memory[0] = FIFO_BYTES + 44;
+	assert(j10_scp_hub_read(0, events, 1) == -EIO);
+	memory[0] = 1;
+	assert(j10_scp_hub_read(0, events, 1) == -EIO);
+	memory[0] = FIFO_BYTES - 44;
+	memory[1] = 440;
+	memory[2]++;
+	assert(j10_scp_hub_read(44, events, 2) == -EIO);
+	memory[2]--;
+	memory[4 + (FIFO_BYTES - 44) / 4] = 7;
+	memory[4] = 3;
+	assert(j10_scp_hub_read(44, events, 2) == 2 && memory[0] == 44);
+	assert(events[0].sensor_type == 7 && events[1].sensor_type == 3);
+	assert(!j10_scp_hub_read(44, events, 2));
+	memory[0] = FIFO_BYTES - 44;
+	assert(j10_scp_hub_read(FIFO_BYTES, events, 1) == 1);
+	assert(memory[0] == FIFO_BYTES && !j10_scp_hub_read(0, events, 1));
+	assert(!memory[0] && j10_scp_hub_read(44 * 17, events, 32) == 16);
+	assert(j10_scp_hub_read(44 * 17, events, 32) == 1);
+	pool(4, 1, 113, NULL);
+	pool(2, 1, 0, NULL);
+	pool(2, 1, UINT32_MAX, NULL);
+	pool(2, UINT32_MAX, 1, NULL);
+	assert(!chre_bytes);
+	pool(4, 1, 112, NULL);
+	assert(chre_bytes == 112);
+	memset(cmd, 0x55, sizeof(cmd));
+	assert(j10_scp_chre_write(cmd, 129) == -EMSGSIZE);
+	assert(!j10_scp_chre_write(cmd, 128));
+	assert(bank[2].base[0] == 1 && bank[2].base[33] == 0x55555555);
+	bank[2].set = 0;
+	assert(j10_scp_chre_consumed(113) == -EINVAL);
+	assert(!j10_scp_chre_consumed(112));
+	assert(bank[2].base[0] == 2 && bank[2].base[2] == 112 && !bank[2].base[3]);
+	bank[2].set = 0;
+	mode = TIMEOUT;
+	assert(mtk_nanohub_ipi_sync(req, 48) == -ETIMEDOUT);
+	pool(2, 3, 48, req);
+	assert(mtk_nanohub_ipi_sync(req, 48) == -EPIPE);
+	j10_scp_hub_stop(&link);
+	assert(!j10_scp_hub_irq(2, BIT(17)));
+	assert(!j10_scp_hub_start(&link));
+	bank[3].base[30] = 0x180000;
+	irq(3, 15);
+	assert(j10_scp_hub_configure() == -ENODEV);
+	notify(SCP_INIT_DONE, 0, 3);
+	assert(boots == 1);
+	notify(SCP_INIT_DONE, 0, 48);
+	assert(boots == 2);
+	mode = STOP;
+	assert(!pthread_create(&worker, NULL, stop_thread, &link));
+	assert(j10_scp_hub_configure() == -ESHUTDOWN);
+	assert(!pthread_join(worker, NULL));
+	assert(wake_count == relax_count);
+	assert(j10_scp_hub_configure() == -ENODEV);
+	assert(!sem_destroy(&ack) && !sem_destroy(&waiting));
+	puts("SCP mailbox IRQ masks, both READY orders, FIFO, IPI ACK/error, CHRE, timeout and concurrent stop passed");
+}

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include <string.h>
+
+#define __packed __attribute__((packed))
+#define __aligned(v) __attribute__((aligned(v)))
+#include "hf_sensor_io.h"
+#include "hf_sensor_type.h"
+_Static_assert(sizeof(struct hf_manager_cmd) == 52, "cmd");
+_Static_assert(offsetof(struct hf_manager_cmd, delay) == 4, "cmd delay");
+_Static_assert(offsetof(struct hf_manager_cmd, data) == 20, "cmd data");
+_Static_assert(sizeof(struct hf_manager_event) == 76, "event");
+_Static_assert(offsetof(struct hf_manager_event, word) == 12, "event data");
+_Static_assert(sizeof(struct ioctl_packet) == 68, "ioctl");
+_Static_assert(HF_MANAGER_REQUEST_REGISTER_STATUS == 0xc0446101, "register");
+_Static_assert(HF_MANAGER_REQUEST_SENSOR_INFO == 0xc0446106, "info");
+_Static_assert(HF_MANAGER_REQUEST_READY_STATUS == 0xc0446108, "ready");
+_Static_assert(SENSOR_TYPE_ACCELEROMETER == 1 && SENSOR_TYPE_MAGNETIC_FIELD == 2 &&
+	       SENSOR_TYPE_GYROSCOPE == 4 && SENSOR_TYPE_LIGHT == 5 &&
+	       SENSOR_TYPE_PROXIMITY == 8 && SENSOR_TYPE_FOD == 78, "sensor ids");
+
+struct hf_device { bool ready; struct hf_device *next; };
+struct hf_core { int device_lock; struct hf_device *device_list; };
+struct hf_client { struct hf_core *core; };
+#define list_for_each_entry(d, head, member) for (d = *(head); d; d = d->next)
+#define list_empty(head) (*(head) == NULL)
+#define READ_ONCE(x) (x)
+#define mutex_lock(l) assert(++*(l) == 1)
+#define mutex_unlock(l) assert(--*(l) == 0)
+#define pr_err_ratelimited(...) ((void)0)
+static bool ready(struct hf_client *client)
+{
+	struct ioctl_packet packet = {0};
+	@READY@
+	assert(!client->core->device_lock);
+	return packet.status;
+}
+
+struct sensor { uint8_t sensor_type; uint32_t gain; };
+struct registration { int support_size; struct sensor *support_list; };
+static bool sensor_list_bitmap[SENSOR_TYPE_SENSOR_MAX];
+#define unlikely(x) (x)
+#define pr_err(...) ((void)0)
+#define clear_bit(i, p) ((p)[i] = false)
+static bool test_and_set_bit(int index, bool *bits)
+{
+	bool old = bits[index];
+	bits[index] = true;
+	return old;
+}
+static int register_sensors(struct registration *device)
+{
+	uint8_t sensor_type;
+	uint32_t gain;
+	int i = 0, err = 0;
+	@REGISTER@
+}
+static void check_registration(void)
+{
+	struct sensor list[] = {{1, 100}, {4, 100}, {8, 0}};
+	struct registration reg = {3, list};
+	assert(register_sensors(&reg) == -EINVAL);
+	assert(!sensor_list_bitmap[1] && !sensor_list_bitmap[4]);
+	list[2] = (struct sensor){SENSOR_TYPE_SENSOR_MAX, 1};
+	assert(register_sensors(&reg) == -EINVAL);
+	list[2] = (struct sensor){4, 1};
+	assert(register_sensors(&reg) == -EBUSY);
+	assert(!sensor_list_bitmap[1] && !sensor_list_bitmap[4]);
+	list[2] = (struct sensor){8, 1};
+	sensor_list_bitmap[8] = true;
+	assert(register_sensors(&reg) == -EBUSY);
+	assert(!sensor_list_bitmap[1] && !sensor_list_bitmap[4] && sensor_list_bitmap[8]);
+	sensor_list_bitmap[8] = false;
+	assert(!register_sensors(&reg));
+	assert(sensor_list_bitmap[1] && sensor_list_bitmap[4] && sensor_list_bitmap[8]);
+	puts("Registration rollback and retry passed");
+}
+
+typedef uint64_t phys_addr_t;
+struct device_node { bool available, nomap, reusable; };
+struct reserved_mem { phys_addr_t base, size; };
+static struct device_node dt = {true, true, false};
+static struct reserved_mem region = {0x8d000000, 0x300000};
+static struct reserved_mem *lookup = &region;
+static bool board = true, fail_map;
+static int refs, maps;
+static unsigned char memory[0x300000];
+#define __init
+#define __exit
+#define __iomem
+#define CONFIG_MTK_VOW_SUPPORT 1
+#define CONFIG_MTK_VOW_BARGE_IN_SUPPORT 1
+#define SZ_1M 0x100000
+#define SZ_16M 0x1000000
+#define IS_ALIGNED(v, a) (!((v) & ((a)-1)))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
+#define BUILD_BUG_ON(expr) _Static_assert(!(expr), #expr)
+#define EXPORT_SYMBOL_GPL(f)
+#define pr_info(...) ((void)0)
+#define of_machine_is_compatible(x) board
+#define of_find_node_by_path(x) (++refs, &dt)
+#define of_device_is_available(n) ((n)->available)
+#define of_device_is_compatible(n, c) true
+#define of_property_read_bool(n, p) (!strcmp(p,"no-map") ? (n)->nomap : (n)->reusable)
+#define of_reserved_mem_lookup(n) lookup
+#define of_node_put(n) assert(--refs == 0)
+static void *ioremap_wc(phys_addr_t base, phys_addr_t size)
+{
+	assert(base == region.base && size == sizeof(memory));
+	if (fail_map)
+		return NULL;
+	assert(++maps == 1);
+	return memory;
+}
+#define iounmap(x) assert((x) == memory && --maps == 0)
+@MEMORY@
+
+int main(void)
+{
+	struct hf_core core = {0};
+	struct hf_client client = {&core};
+	struct hf_device a = {0}, b = {0};
+	assert(!ready(&client));
+	core.device_list = &a;
+	assert(!ready(&client));
+	a.ready = true;
+	assert(ready(&client));
+	a.next = &b;
+	assert(!ready(&client));
+	b.ready = true;
+	assert(ready(&client));
+	puts("Legacy ABI and 5 READY states passed");
+	check_registration();
+#define REJECT(field, bad, error) do { \
+	__typeof__(field) old = (field); (field) = (bad); \
+	assert(j10_scp_mem_init() == -(error) && !refs && !maps); (field) = old; \
+} while (0)
+	REJECT(board, false, ENODEV);
+	REJECT(dt.available, false, EINVAL);
+	REJECT(dt.nomap, false, EINVAL);
+	REJECT(dt.reusable, true, EINVAL);
+	REJECT(lookup, NULL, ENODEV);
+	REJECT(region.base, 0x40000000, ERANGE);
+	REJECT(region.base, 0x8d001000, ERANGE);
+	REJECT(region.base, 0x90000000, ERANGE);
+	REJECT(region.base, UINT64_MAX - SZ_16M + 1, ERANGE);
+	REJECT(region.size, SZ_1M, ERANGE);
+	REJECT(scp_reserve_mblock[1].num, 0, EINVAL);
+	REJECT(scp_reserve_mblock[1].size, 0, EINVAL);
+	REJECT(scp_reserve_mblock[2].size, UINT64_MAX, EINVAL);
+	REJECT(fail_map, true, ENOMEM);
+	assert(!scp_get_reserve_mem_phys(-1) && !scp_get_reserve_mem_size(NUMS_MEM_ID));
+	assert(!scp_get_reserve_mem_virt(NUMS_MEM_ID));
+	static const uint32_t offsets[] = {0, 0x4a700, 0x14a700, 0x2ca700, 0x2e3700, 0x2e7d00};
+	memset(memory, 0xab, sizeof(memory));
+	for (region.base = 0x50000000; region.base < 0x90000000; region.base += SZ_16M) {
+		assert(!j10_scp_mem_init() && !refs && maps == 1);
+		for (int i = 0; i < NUMS_MEM_ID; i++) {
+			assert(scp_get_reserve_mem_phys(i) == region.base + offsets[i]);
+			assert(scp_get_reserve_mem_virt(i) == (uintptr_t)(memory + offsets[i]));
+			assert(scp_get_reserve_mem_size(i) == offsets[i+1] - offsets[i]);
+		}
+		j10_scp_mem_exit();
+	}
+	for (unsigned int i = 0; i < sizeof(memory); i++)
+		assert(memory[i] == 0xab);
+	puts("14 rejections, 64 dynamic bases x 5 SCP regions, no RAM writes passed");
+}

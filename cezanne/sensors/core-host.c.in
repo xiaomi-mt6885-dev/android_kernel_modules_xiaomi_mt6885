@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise the staged core and transport together, without hardware. */
+#include <assert.h>
+#undef static_assert
+#define static_assert(expr) _Static_assert(expr, #expr)
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint8_t u8;
+typedef uint64_t phys_addr_t;
+typedef int atomic_t;
+typedef int irqreturn_t;
+struct regmap { u32 value[0x2000]; };
+struct j10_supply { int unused; };
+static int supply_error;
+static bool race_cold;
+#define j10_supply_off(s) supply_error
+static void delay(unsigned int us);
+#define udelay(n) delay(n)
+struct platform_device { struct device { int unused; } dev; };
+struct clk { unsigned int rate; };
+struct completion { unsigned int done; };
+struct arm_smccc_res { unsigned long a0; };
+struct reserved_mem { phys_addr_t base, size; };
+struct device_node { const char *full_name; int no_map, reusable; struct reserved_mem mem; };
+static struct device_node dt_root, blocks[2];
+static struct regmap top, pmic;
+static struct clk ref;
+static struct platform_device dev, other;
+static u32 cfg[1024], clkctrl[1024], core0[1024], core1[1024], infra[1024], gpio[1024], sram[16];
+static struct { u32 base[64], set, clr; } bank[5];
+static u32 fifo[0x100000 / 4];
+static u32 share;
+static unsigned int writes, scu_writes, irq_mask, enabled, requests, faults, released, groups;
+static unsigned int cali, awake_count, relax_count, spm;
+static enum { GOOD, CHRE_FIRST, SMC_FAIL, BAD_IRQ, NO_SYSTEM, NO_CHRE, NO_SLEEP,
+	      NO_OSC, AWAKE_FAIL, AWAKE_TIMEOUT, NO_FIFO, BAD_FIFO, BAD_LOGGER } mode;
+#define __packed __attribute__((packed))
+#define __iomem
+#define __free(type)
+#define SZ_4K 0x1000
+#define SZ_1M 0x100000
+#define SZ_4M 0x400000
+#define U32_MAX UINT32_MAX
+#define memcpy_fromio memcpy
+#define BIT(n) (1U << (n))
+#define GENMASK(a, b) ((~0U >> (31 - (a))) & (~0U << (b)))
+#define ARRAY_SIZE(a) ((int)(sizeof(a) / sizeof(*(a))))
+#define EXPORT_SYMBOL_GPL(n)
+#define MODULE_LICENSE(...)
+#define MODULE_DESCRIPTION(...)
+#define DEFINE_SPINLOCK(name) DEFINE_MUTEX(name)
+#define DEFINE_MUTEX(name) pthread_mutex_t name = PTHREAD_MUTEX_INITIALIZER
+#define mutex_lock(p) assert(!pthread_mutex_lock(p))
+#define mutex_unlock(p) assert(!pthread_mutex_unlock(p))
+#define spin_lock_irqsave(p, f) do { (f) = 1; mutex_lock(p); } while (0)
+#define spin_unlock_irqrestore(p, f) do { assert((f)); mutex_unlock(p); } while (0)
+#define DECLARE_COMPLETION(name) struct completion name
+#define complete(p) ((p)->done++)
+#define init_completion(p) ((p)->done = 0)
+#define reinit_completion init_completion
+#define msecs_to_jiffies(ms) (ms)
+#define atomic_set(p, v) (*(p) = (v))
+#define atomic_read(p) (*(p))
+#define atomic_cmpxchg(p, x, y) __sync_val_compare_and_swap(p, x, y)
+#define IRQ_NONE 0
+#define IRQ_HANDLED 1
+#define MT6359P_BUCK_VGPU11_SSHUB_CON0 0x15aa
+#define MT6359P_LDO_VSRAM_OTHERS_SSHUB 0x1f28
+#define dsb(x) ((void)0)
+#define pr_err(...) ((void)0)
+#define pr_info(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define pr_warn(...) assert(0)
+#define clk_prepare_enable(c) (enabled++, 0)
+#define clk_disable_unprepare(c) ((void)enabled--)
+#define clk_get_rate(c) ((c)->rate)
+#define clk_put(c) assert((c) == &ref && !enabled)
+#define arm_smccc_smc(cmd, on, a, b, c, d, e, f, res) smc(cmd, on, res)
+#define regmap_read(m, r, v) (*(v) = (m)->value[r], 0)
+#define readl_poll_timeout(p, v, cond, delay, limit) ((v) = readl(p), (cond) ? 0 : -ETIMEDOUT)
+#define enable_irq(i) (irq_mask |= BIT(i))
+#define disable_irq(i) (irq_mask &= ~BIT(i))
+#define disable_irq_nosync(i) disable_irq(i)
+#define IS_ERR_OR_NULL(p) (!(p))
+#define IS_ALIGNED(val, mask) (!((val) % (mask)))
+#define devres_open_group(d, s, f) (++groups)
+#define devres_close_group(d, s) assert(groups == 1)
+#define devres_release_group(d, s) assert(groups-- == 1)
+#define of_find_node_by_path(p) (&dt_root)
+#define of_node_name_prefix(np, p) (!strncmp((np)->full_name, p, strlen(p)))
+#define kbasename(s) (s)
+#define of_property_read_bool(np, p) (!strcmp((p), "no-map") ? (np)->no_map : (np)->reusable)
+#define of_reserved_mem_lookup(np) (&(np)->mem)
+#define for_each_available_child_of_node_scoped(r, n) \
+	for (struct device_node *n = blocks; n < blocks + ARRAY_SIZE(blocks); n++)
+#define usleep_range(a,b) do { if (race_cold) core1[0x80/4] = 4; } while (0)
+static void smc(u32, bool, struct arm_smccc_res *);
+static int regmap_write(struct regmap *, u32, u32);
+static u32 readl(const void *);
+static void writel(u32, void *);
+static int wait_for_completion_timeout(struct completion *, int);
+@HUB@
+@CORE@
+@METER@
+
+static int prepare_platform(void)
+{
+	int ret = reservations();
+
+	if (ret)
+		return ret;
+	scp.ref = &ref;
+	scp.top = &top;
+	scp.gpio = gpio;
+	scp.sram = sram;
+	scp.meter = (struct j10_meter){ meter, analog, clkctrl };
+	scpreg.cfg = cfg;
+	scpreg.clkctrl = clkctrl;
+	scpreg.cfg_core0 = core0;
+	scpreg.cfg_core1 = core1;
+	scpreg.scpsys = infra;
+	for (int i = 1; i <= 4; i++) {
+		scp.irq[i] = i;
+		scp.link.mbox[i] = (struct j10_scp_mbox){ bank[i].base, &bank[i].set, &bank[i].clr };
+	}
+	return check_power(&pmic);
+}
+
+static int regmap_write(struct regmap *m, u32 offset, u32 value)
+{
+	assert(m == &top && enabled == 1 && value == BIT(23));
+	assert(offset == CLK_CFG_0_SET || offset == CLK_CFG_0_CLR);
+	writes++;
+	m->value[CLK_CFG_0] ^= value;
+	return 0;
+}
+
+static void smc(u32 cmd, bool on, struct arm_smccc_res *res)
+{
+	assert(cmd == 0xc2000232U && enabled == 1 && !(top.value[CLK_CFG_0] & BIT(23)));
+	assert(requests != on);
+	writes++;
+	res->a0 = mode == SMC_FAIL;
+	if (!res->a0)
+		requests = on;
+}
+
+static u32 readl(const void *p)
+{
+	assert(p == gpio + 0x480 / 4 || (requests && enabled && !(top.value[CLK_CFG_0] & BIT(23))));
+	return *(const u32 *)p;
+}
+
+static void writel(u32 value, void *p)
+{
+	assert(requests == 1 && enabled == 1 && !(top.value[CLK_CFG_0] & BIT(23)));
+	writes++;
+	scu_writes++;
+	if (own) {
+		write_meter(value, p);
+		return;
+	}
+	if (p == INFRA_IRQ_SET) {
+		assert(!readl(p));
+		if (value == 0xa1)
+			awake_count++;
+		else {
+			assert(value == 0xa2);
+			relax_count++;
+		}
+		value = mode == AWAKE_FAIL ? 0 : (mode == AWAKE_TIMEOUT ? value : 0xa0);
+	} else if (p == INFRA_IRQ_CLEAR) {
+		*(u32 *)INFRA_IRQ_SET = 0;
+	} else if (p == R_CORE0_SW_RSTN_CLR) {
+		assert(irq_mask == 0x1e && !released && value == 1);
+		assert(readl(DRAM_RESV_ADDR_REG) == share && readl(DRAM_RESV_SIZE_REG) == 3 * SZ_1M);
+		released++;
+		core0[0x70/4] = core1[0x70/4] = B_CORE_HALT;
+	} else if (p == R_CORE0_SW_RSTN_SET || p == R_CORE1_SW_RSTN_SET) {
+		assert(!irq_mask && released && !hub.link && value == 1);
+	} else if (p == SCP_TO_SPM_REG) {
+		assert(!spm && value == 1);
+		spm++;
+	}
+	for (int i = 1; i <= 4; i++)
+		if (p == &bank[i].clr) {
+			assert(spm == 1 && (bank[i].clr & value) == value);
+			bank[i].clr &= ~value;
+			return;
+		}
+	*(u32 *)p = value;
+}
+
+phys_addr_t scp_get_reserve_mem_phys(enum scp_reserve_mem_id_t id)
+{
+	assert(id == SENS_MEM_ID || id == VOW_MEM_ID);
+	return id == SENS_MEM_ID ? share + 0x4a700 : share;
+}
+phys_addr_t scp_get_reserve_mem_size(enum scp_reserve_mem_id_t id)
+{
+	assert(id == SENS_MEM_ID);
+	return SZ_1M;
+}
+phys_addr_t scp_get_reserve_mem_virt(enum scp_reserve_mem_id_t id)
+{
+	assert(id == SENS_MEM_ID);
+	return (uintptr_t)fifo;
+}
+
+static void deliver(int box, u32 mask)
+{
+	assert(irq_mask & BIT(box));
+	bank[box].clr = mask;
+	assert(mailbox(box, &scp.irq[box]) == IRQ_HANDLED);
+	assert(!bank[box].clr || mode == BAD_IRQ || mode == BAD_LOGGER);
+	assert(spm == (mode != BAD_IRQ && mode != BAD_LOGGER));
+	spm = 0;
+}
+
+static void report_chre(void)
+{
+	union SCP_SENSOR_HUB_DATA msg = {};
+	u32 *frame = bank[4].base + 34;
+
+	msg.notify_rsp.action = SENSOR_HUB_NOTIFY;
+	msg.notify_rsp.event = SCP_INIT_DONE;
+	frame[0] = J10_IPI_SENSOR;
+	frame[1] = 48;
+	memcpy(frame + 2, &msg, 48);
+	deliver(4, BIT(17));
+}
+
+static int wait_for_completion_timeout(struct completion *done, int ms)
+{
+	assert(released && requests && enabled);
+	if (done == &scp.system) {
+		assert(ms == 8000);
+		if (mode == BAD_LOGGER) {
+			bank[3].base[24] = 0x4c4f4702;
+			deliver(3, BIT(12));
+		} else if (mode == BAD_IRQ)
+			deliver(1, BIT(31));
+		else if (mode != NO_SYSTEM) {
+			if (mode == CHRE_FIRST) {
+				report_chre();
+				bank[3].base[24] = 0x4c4f4701;
+				bank[3].base[30] = 0x180000;
+				deliver(3, BIT(12) | BIT(15));
+			}
+			bank[1].base[40] = 0x180000;
+			deliver(1, BIT(20));
+			if (mode == CHRE_FIRST)
+				assert(j10_scp_hub_configure() == -EAGAIN);
+		}
+	} else if (done == &scp.sleep) {
+		const u32 target[] = {196, 280, 360};
+		assert(ms == 500 && cali < 3 && bank[1].set == BIT(2));
+		assert(bank[1].base[4] == 7 && bank[1].base[5] ==
+		       (target[cali] | ((u32)scp.client.trims[cali] << 16)));
+		bank[1].set = 0;
+		cali++;
+		if (cali == 3) {
+			bank[3].base[24] = 0x4c4f4701;
+			bank[3].base[25] = 0xffffffff;
+			deliver(3, BIT(12));
+			bank[3].base[24] = 0x4c4f4703;
+			deliver(3, BIT(12));
+		}
+		if (cali == 3 && mode != NO_OSC)
+			*(u32 *)CLK_SW_SEL = BIT(10);
+		if (mode != NO_SLEEP)
+			deliver(1, BIT(26));
+	} else if (done == &scp.both) {
+		assert(ms == 8000 && cali == 3);
+		if (mode != CHRE_FIRST && mode != NO_CHRE)
+			report_chre();
+	} else {
+		assert(done == &ack && ms == 500 && cali == 3);
+		u32 *frame = bank[2].base;
+		assert(bank[2].set == 1 && frame[0] == J10_IPI_SENSOR && frame[1] == 48);
+		assert(frame[2] == 0x400 && frame[3] == share + 0x4a700 && frame[4] == SZ_1M);
+		bank[2].set = 0;
+		memcpy(frame + 34, frame, 14 * 4);
+		if (mode == BAD_FIFO)
+			frame[36] |= BIT(16);
+		if (mode != NO_FIFO)
+			deliver(2, BIT(17));
+	}
+	if (!done->done)
+		return 0;
+	done->done--;
+	return 1;
+}
+
+static void report_fault(void *priv, int error)
+{
+	assert(priv == bank && error < 0);
+	faults++;
+}
+static void push(void *priv, u32 wp, u64 timestamp, u64 counter) { assert(0); }
+static void chre(void *priv, const u8 *data, unsigned int len) { assert(0); }
+static struct j10_scp_client client = {
+	.pmic = &dev.dev, .priv = bank, .push = push, .chre = chre, .fault = report_fault,
+};
+
+static void setup(void)
+{
+	assert(!groups && !enabled && !requests && !irq_mask && !scp.pdev && !hub.link);
+	writes = scu_writes = faults = released = cali = awake_count = relax_count = spm = 0;
+	loader_used = false;
+	calibration_passed = false;
+	supply_error = 0;
+	race_cold = false;
+	client.prepare_sshub = false;
+	mode = GOOD;
+	memset(bank, 0, sizeof(bank));
+	memset(infra, 0, sizeof(infra));
+	memset(clkctrl, 0, sizeof(clkctrl));
+	memset(core0, 0, sizeof(core0));
+	memset(core1, 0, sizeof(core1));
+	memset(fifo, 0xa5, sizeof(fifo));
+	setup_meter();
+	client.claim_meter = NULL;
+	client.release_meter = NULL;
+	client.trims[0] = 15;
+	client.trims[1] = 62;
+	client.trims[2] = 121;
+	top.value[CLK_CFG_0] = BIT(23);
+	ref.rate = 26000000;
+	gpio[0x480 / 4] = 1 << 12;
+	pmic.value[0x15aa] = (28 << 4) | 1;
+	pmic.value[0x1f28] = 0;
+	pmic.value[0x1ac] = 0;
+	share = 0x81000000;
+	blocks[0] = (struct device_node){ "mblock-9-SCP-reserved", 1, 0, {0xa0000000, SZ_4M} };
+	blocks[1] = (struct device_node){ "mblock-10-OTHER-reserved", 1, 0, {0xb0000000, SZ_4M} };
+	sram[1] = 0xa0000000;
+	sram[2] = 0x2000;
+	sram[3] = 0xa0010000;
+	sram[4] = 0x106400;
+	core0[0] = core1[0] = core0[1] = core1[1] = 0xff00;
+}
+
+#define reject(what, expected) do { \
+	setup(); what; assert(j10_scp_core_start(&dev, &client) == (expected)); \
+	assert(!released && !writes && !loader_used); \
+} while (0)
+#define preboot(what, expected) do { \
+	setup(); what; assert(j10_scp_core_start(&dev, &client) == (expected)); \
+	assert(!released && !scu_writes && !loader_used && top.value[CLK_CFG_0] == BIT(23)); \
+} while (0)
+
+int main(void)
+{
+	reject(client.trims[2] = 0, -EINVAL);
+	reject(client.trims[0] = 128, -EINVAL);
+	reject(share = 0, -ENODEV);
+	reject(blocks[0].no_map = 0, -EINVAL);
+	reject(blocks[0].reusable = 1, -EINVAL);
+	reject(blocks[0].mem.base = share + 0x10000, -ERANGE);
+	reject(blocks[0].mem.base = 0xffe00000, -ERANGE);
+	reject(blocks[0].mem.size = 0x300000, -ERANGE);
+	reject(blocks[0].full_name = "mblock-x-SCP-reserved", -ENODEV);
+	reject(blocks[1] = blocks[0], -EINVAL);
+	reject(gpio[0x480/4] = 0, -EHOSTDOWN);
+	reject(pmic.value[0x15aa] ^= BIT(4), -EHOSTDOWN);
+	reject(pmic.value[0x1f28] = 1, -EHOSTDOWN);
+	reject(pmic.value[0x1ac] = BIT(2), -EHOSTDOWN);
+	reject(top.value[CLK_CFG_0] = BIT(16), -EHOSTDOWN);
+	reject(ref.rate /= 2, -EHOSTDOWN);
+	preboot(mode = SMC_FAIL, -EIO);
+	for (int i = 0; i < 2; i++) {
+		u32 *c = i ? core1 : core0;
+		preboot(c[0] = 0xff01, -EBUSY);
+		preboot(c[1] = 0xff01, -EBUSY);
+		preboot(c[0] = c[1] = 1, -EBUSY);
+		preboot(c[0x70/4] = B_CORE_HALT, -EBUSY);
+		preboot(c[0x80/4] = 4, -EBUSY);
+		preboot(c[0x30/4] = 1, -EBUSY);
+		preboot(c[0x54/4] = CORE_REBOOT_OK, -EBUSY);
+	}
+	preboot(race_cold = true, -EBUSY);
+	preboot(core0[0x44/4] = 1, -EBUSY);
+	preboot(core0[0x48/4] = 1, -EBUSY);
+	preboot(sram[1]--, -ENOEXEC);
+	preboot(sram[2] = 0, -ENOEXEC);
+	preboot(sram[4] = 0x400000, -ENOEXEC);
+	preboot(bank[2].set = 1, -EBUSY);
+	preboot(bank[4].clr = 1, -EBUSY);
+	@METER_CASES@
+	const int status[] = {0, 0, -EIO, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -ETIMEDOUT,
+			      -EHOSTDOWN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -EREMOTEIO, -EPROTO};
+	for (int i = 0; i < ARRAY_SIZE(status); i++) {
+		if (i == SMC_FAIL)
+			continue;
+		setup();
+		mode = i;
+		if (mode == CHRE_FIRST)
+			top.value[CLK_CFG_0] = 0;
+		assert(j10_scp_core_start(&dev, &client) == status[i]);
+		assert(loader_used && released == 1);
+		if (!status[i]) {
+			assert(hub.configured && cali == 3 && awake_count == 4 && relax_count == 4);
+			assert(j10_scp_core_start(&other, &client) == -EBUSY);
+			j10_scp_core_stop(&other);
+			assert(hub.link && irq_mask == 0x1e);
+			assert(mailbox(1, &scp.irq[1]) == IRQ_NONE);
+			j10_scp_core_stop(&dev);
+		}
+		assert(!hub.link && !irq_mask && !groups && !requests && !enabled);
+		assert(top.value[CLK_CFG_0] == (mode == CHRE_FIRST ? 0 : BIT(23)));
+		assert(j10_scp_core_start(&dev, &client) == -EALREADY);
+		assert(faults == (mode == BAD_IRQ || mode == BAD_LOGGER || mode == AWAKE_FAIL || mode == AWAKE_TIMEOUT));
+		if (mode == BAD_IRQ)
+			assert(bank[1].clr == BIT(31) && !spm);
+		if (mode == BAD_LOGGER)
+			assert(bank[3].clr == BIT(12) && !spm);
+		if (mode < NO_FIFO && status[i])
+			assert(fifo[0] == 0xa5a5a5a5);
+	}
+	puts("SCP core, 16 preflight refusals, 23 pre-boot rollbacks, READY orders, logger INIT/WAKEUP, blocked unknown logger, trims, IRQ faults and teardown passed");
+}

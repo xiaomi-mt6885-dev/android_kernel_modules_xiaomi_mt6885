@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Simulated J10 firmware and hf_manager, exercising the actual bridge. */
+#include <assert.h>
+#undef static_assert
+#define static_assert(expr) _Static_assert(expr, #expr)
+#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#define __packed __attribute__((packed))
+#define __aligned(v) __attribute__((aligned(v)))
+#define __iomem
+#include "hf_sensor_io.h"
+#include "hf_sensor_type.h"
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint8_t u8;
+typedef int32_t s32;
+typedef int64_t s64;
+typedef int atomic_t;
+struct completion { unsigned int done; };
+struct list_head { int unused; };
+struct platform_device { struct device { int unused; } dev; };
+struct work_struct { void (*fn)(struct work_struct *); bool pending; };
+struct delayed_work { struct work_struct work; };
+struct hf_manager { int (*report)(struct hf_manager *, struct hf_manager_event *); };
+@HFDEV@
+#define HF_DEVICE_IO_INTERRUPT 0
+#define HF_DEVICE_IO_ASYNC 1
+#define U32_MAX UINT32_MAX
+#define S64_MAX INT64_MAX
+#define NSEC_PER_SEC 1000000000ULL
+#define NSEC_PER_MSEC 1000000ULL
+#define BIT(n) (1U << (n))
+#define min(a,b) ((a) < (b) ? (a) : (b))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof(*(a)))
+#define sizeof_field(s, f) sizeof(((s *)0)->f)
+#define pr_info(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define pr_err pr_info
+#define EXPORT_SYMBOL_GPL(n)
+#define MODULE_LICENSE(...)
+#define MODULE_DESCRIPTION(...)
+#define DEFINE_SPINLOCK(name) DEFINE_MUTEX(name)
+#define DEFINE_MUTEX(name) pthread_mutex_t name = PTHREAD_MUTEX_INITIALIZER
+#define mutex_lock(p) assert(!pthread_mutex_lock(p))
+#define mutex_unlock(p) assert(!pthread_mutex_unlock(p))
+#define spin_lock_irqsave(p, f) do { (f) = 1; mutex_lock(p); } while (0)
+#define spin_unlock_irqrestore(p, f) do { assert((f)); mutex_unlock(p); } while (0)
+#define local_irq_save(f) ((f) = 1)
+#define local_irq_restore(f) assert(f)
+#define complete(p) ((p)->done++)
+#define init_completion(p) ((p)->done = 0)
+#define reinit_completion init_completion
+#define msecs_to_jiffies(ms) (ms)
+#define atomic_set(p, v) (*(p) = (v))
+#define atomic_read(p) (*(p))
+#define atomic_cmpxchg(p, x, y) __sync_val_compare_and_swap(p, x, y)
+#define check_add_overflow __builtin_add_overflow
+#define div64_u64(a,b) ((a)/(b))
+#define div_s64(a,b) ((a)/(s32)(b))
+#define INIT_WORK(p,f) ((p)->fn = (f))
+#define INIT_DELAYED_WORK(p,f) INIT_WORK(&(p)->work,(f))
+#define schedule_work(p) ((p)->pending = true)
+#define schedule_delayed_work(p,ms) do {assert((ms) == 10000); schedule_work(&(p)->work);} while (0)
+#define cancel_work_sync(p) ((p)->pending = false)
+#define cancel_delayed_work_sync(p) cancel_work_sync(&(p)->work)
+static u64 now, ticks;
+static u32 rate;
+static int retries;
+#define ktime_get_boottime_ns() now
+#define __arch_counter_get_cntvct() ticks
+#define arch_timer_get_cntfrq() rate
+#define usleep_range(a,b) do {assert(a == 2000 && b == 4000); retries++;} while (0)
+static void strscpy(char *out, const char *in, size_t n)
+{
+	size_t len = strnlen(in,n-1);
+	memcpy(out,in,len);
+	out[len] = 0;
+}
+static int wait_for_completion_timeout(struct completion *p, int t)
+{
+	assert(t == 100);
+	if (!p->done)
+		return 0;
+	p->done--;
+	return 1;
+}
+static u32 get_unaligned_le32(const u8 *src)
+{
+	u32 v;
+	memcpy(&v,src,4);
+	return v;
+}
+static void put_unaligned_le32(u32 v, u8 *dst)
+{
+	memcpy(dst,&v,4);
+}
+static int hf_device_register(struct hf_device *);
+static void hf_device_unregister(struct hf_device *);
+static int hf_manager_create(struct hf_device *);
+static int hf_manager_destroy(struct hf_manager *);
+@NANO@
+@REF@
+
+static struct platform_device dev, other;
+static struct j10_scp_client client;
+static struct hf_manager_event received[64];
+static struct data_unit_t fifo[80];
+static unsigned int events, pos, syncs, queried, requests, consumed, faults, backlog;
+static int booted, registered, error;
+static enum { OK, ABSENT, INFO_ERR, CUST_ERR, PARTIAL, REG_ERR, CREATE_ERR,
+	      NO_ACK, BAD_SEQ, BAD_CRC, NACK, BUSY, REJECT, BAD_DATA, SYNC_ERR,
+	      DIRECT, DIRECT_NEG, BAD_REASON, DOUBLE_ACK, BAD_LEN } mode;
+static u8 last[128];
+static int report(struct hf_manager *m, struct hf_manager_event *event)
+{
+	if (backlog) {
+		backlog--;
+		return -EAGAIN;
+	}
+	assert(events < ARRAY_SIZE(received));
+	received[events++] = *event;
+	return 0;
+}
+static struct hf_manager manager = {.report = report};
+static int hf_device_register(struct hf_device *dev)
+{
+	assert(!registered && dev->support_size && !dev->manager);
+	if (mode == REG_ERR)
+		return -ENOMEM;
+	registered++;
+	return 0;
+}
+static void hf_device_unregister(struct hf_device *dev)
+{
+	assert(registered-- == 1 && !dev->manager);
+}
+static int hf_manager_create(struct hf_device *dev)
+{
+	assert(registered && !dev->manager && dev->device_bus == 1);
+	if (mode == CREATE_ERR)
+		return -EBUSY;
+	dev->manager = &manager;
+	return 0;
+}
+static int hf_manager_destroy(struct hf_manager *m)
+{
+	assert(m == &manager && nano.hf.manager && !nano.work.pending && !nano.sync.work.pending);
+	nano.hf.manager = NULL;
+	return 0;
+}
+int j10_scp_core_start(struct platform_device *p, const struct j10_scp_client *c)
+{
+	assert(p == &dev && !booted && c->push && c->chre && c->fault);
+	client = *c;
+	booted = 1;
+	return 0;
+}
+void j10_scp_core_stop(struct platform_device *p)
+{
+	assert(p == &dev && booted && !registered);
+	booted = 0;
+}
+int j10_scp_hub_read(u32 wp, struct data_unit_t *out, unsigned int capacity)
+{
+	assert(booted && registered && capacity == 16 && !(wp % 44));
+	if (mode == BAD_DATA)
+		return -EIO;
+	assert(wp/44 >= pos && wp/44 <= ARRAY_SIZE(fifo));
+	unsigned int count = min(wp/44-pos, capacity);
+	memcpy(out, fifo + pos, sizeof(*out) * count);
+	pos += count;
+	return count;
+}
+int mtk_nanohub_ipi_sync(unsigned char *packet, unsigned int len)
+{
+	union SCP_SENSOR_HUB_DATA *req = (void *)packet;
+	assert(booted && len == 48);
+	if (req->req.action == SENSOR_HUB_SET_CUST) {
+		assert(queried < 9 && req->req.sensorType == physical[queried].type - 1);
+		assert(req->set_cust_req.getInfo.action == CUST_ACTION_GET_SENSOR_INFO);
+		queried++;
+		if (mode == ABSENT || (mode == PARTIAL && req->req.sensorType != ID_LIGHT))
+			return -EREMOTEIO;
+		if (mode == INFO_ERR)
+			return -ETIMEDOUT;
+		if (mode == CUST_ERR)
+			req->set_cust_rsp.getInfo.action++;
+		memset(req->set_cust_rsp.getInfo.sensorInfo.name, 'a', 16);
+		strcpy(req->set_cust_rsp.getInfo.sensorInfo.mag_dev_info.libname, "libmag");
+	} else if (req->req.action == SENSOR_HUB_SET_TIMESTAMP) {
+		assert(req->set_config_req.ap_timestamp == now && req->set_config_req.arch_counter == ticks);
+		syncs++;
+		if (mode == SYNC_ERR)
+			return -EPIPE;
+	} else {
+		assert(req->req.action == SENSOR_HUB_RAW_DATA && req->req.sensorType == ID_GYROSCOPE);
+		assert(req->req.data[0] == 1);
+	}
+	return 0;
+}
+static u32 reference(const void *src, unsigned int bytes)
+{
+	u32 aligned[32] = {};
+	assert(bytes <= sizeof(aligned));
+	memcpy(aligned,src,bytes);
+	return crc32((u8 *)aligned,bytes,UINT32_MAX);
+}
+static void respond(bool ack)
+{
+	u8 msg[46] = {0x31};
+	u32 reason = ack ? 0 : 0x1091;
+	if (mode == BAD_REASON)
+		reason = 0x1090;
+	if (mode == DOUBLE_ACK)
+		reason = 0;
+	unsigned int len = ack ? 32 : 1;
+	if (mode == BAD_LEN)
+		len = 2;
+	if (mode == BUSY)
+		reason = 2;
+	if (mode == NACK)
+		reason = 1;
+	put_unaligned_le32(get_unaligned_le32(last+1) + (mode == BAD_SEQ),msg+1);
+	put_unaligned_le32(reason,msg+5);
+	msg[9] = len;
+	msg[10] = mode != REJECT && mode != DIRECT_NEG;
+	put_unaligned_le32(reference(msg,10+len),msg+10+len);
+	if (mode == BAD_CRC)
+		msg[10] ^= 1;
+	client.chre(client.priv, msg, 14+len);
+}
+int j10_scp_chre_write(const u8 *buf, unsigned int len)
+{
+	assert(booted && registered && len >= 34 && len <= 66 && len == (unsigned int)buf[9]+14);
+	assert(buf[0] == 0x31 && get_unaligned_le32(buf+1) == requests+1);
+	assert(get_unaligned_le32(buf+5) == 0x1091 && get_unaligned_le32(buf+10) == 0x300);
+	assert(get_unaligned_le32(buf+len-4) == reference(buf,len-4));
+	assert(!buf[28] && !buf[29]);
+	memcpy(last,buf,len);
+	requests++;
+	if (mode == DIRECT || mode == DIRECT_NEG || mode == BAD_REASON || mode == BAD_LEN)
+		respond(false);
+	else if (mode != NO_ACK)
+		respond(true);
+	return 0;
+}
+int j10_scp_chre_consumed(unsigned int bytes)
+{
+	assert(bytes == 46 || bytes == 15 || (mode == BAD_LEN && bytes == 16));
+	consumed++;
+	if (bytes == 46 && (mode == OK || mode == REJECT || mode == DOUBLE_ACK))
+		respond(false);
+	return 0;
+}
+static void notify(void *priv, int err)
+{
+	assert(priv == &dev && err < 0);
+	error = err;
+	faults++;
+}
+static struct j10_scp_client owner = {.fault = notify, .priv = &dev};
+static void init(void)
+{
+	assert(!nano.pdev && !booted && !registered);
+	memset(fifo,0,sizeof(fifo));
+	mode = OK;
+	now = 19000000000ULL;
+	ticks = 39000000;
+	rate = 13000000;
+	events = pos = syncs = queried = requests = consumed = faults = backlog = retries = error = 0;
+}
+static void run(struct work_struct *w)
+{
+	assert(w->pending);
+	w->pending = false;
+	w->fn(w);
+}
+static void verify_filter(void)
+{
+	struct j10_filter f = {};
+	struct j10_sample sample = {100000000, 80000000, 1000, 14000, 0};
+	assert(!update_clock(&f,&sample) && f.offset == 19000000);
+	sample.hub_ns += 10000;
+	assert(!update_clock(&f,&sample) && f.count == 1);
+	sample.ap_ns += 10000000;
+	sample.hub_ns += 10000000;
+	assert(!update_clock(&f,&sample) && f.offset == 18995000);
+	for (int i=1; i<=40; i++) {
+		sample.ap_ns += 10000000;
+		sample.hub_ns += 10000000;
+		assert(!update_clock(&f,&sample));
+	}
+	assert(f.count == 16 && f.offset == 18990000);
+	sample.ap_ns += 11000000000ULL;
+	sample.hub_ns = sample.ap_ns + 2000000;
+	assert(!update_clock(&f,&sample) && f.count == 1 && f.offset == -3000000);
+	sample.counter = sample.ap_counter + 1;
+	assert(update_clock(&f,&sample) == -ERANGE);
+}
+static void verify_stream(void)
+{
+	struct hf_manager_event ev;
+	struct data_unit_t unit = {};
+	init();
+	assert(!j10_nanohub_start(&dev,&owner));
+	assert(queried == 9 && registered && syncs == 1 && nano.hf.support_size == 9);
+	assert(nano.info[0].gain == 1000 && strlen(nano.info[0].name) == 15);
+	assert(!strcmp(nano.info[1].vendor,"libmag") && !strcmp(nano.info[8].vendor,"xiaomi"));
+	assert(j10_nanohub_start(&other,&owner) == -EBUSY);
+	j10_nanohub_stop(&other);
+	assert(booted);
+	run(&nano.sync.work);
+	assert(syncs == 2 && nano.sync.work.pending);
+	for (int i=0; i<35; i++) {
+		fifo[i].sensor_type = ID_ACCELEROMETER;
+		fifo[i].time_stamp = 12000000000ULL + i*1000;
+		fifo[i].accelerometer_t.x = -42;
+		fifo[i].accelerometer_t.status = 3;
+		fifo[i].accelerometer_t.x_bias = 99;
+	}
+	fifo[1].sensor_type = ID_PROXIMITY;
+	fifo[1].proximity_t.oneshot = -1;
+	fifo[1].proximity_t.steps = 24;
+	fifo[2].sensor_type = ID_PRESSURE;
+	fifo[2].pressure_t.status = 2;
+	fifo[3].flush_action = BIAS_ACTION;
+	fifo[4].flush_action = FLUSH_ACTION;
+	fifo[5].sensor_type = ID_SENSOR_MAX;
+	fifo[6].flush_action = RAW_ACTION+1;
+	fifo[7].time_stamp = fifo[0].time_stamp;
+	fifo[8].sensor_type = ID_GYROSCOPE;
+	fifo[8].flush_action = TEST_ACTION;
+	fifo[9].flush_action = CALI_ACTION;
+	backlog = 3;
+	client.push(NULL,44*18,13000000000ULL,ticks-13000);
+	client.push(NULL,44*35,13000000000ULL,ticks-13000);
+	run(&nano.work);
+	assert(events == 32 && retries == 3 && pos == 35 && !faults);
+	assert(received[0].timestamp == 17999000000LL && received[0].sensor_type == 1);
+	assert(received[0].accurancy == 3 && received[0].word[0] == -42 && received[0].word[3] == 99);
+	assert(received[1].sensor_type == 8 && received[1].word[0] == -1 && received[1].word[1] == 24);
+	assert(received[2].accurancy == 2 && !received[2].word[3]);
+	assert(received[3].action == BIAS_ACTION && received[3].word[0] == 99);
+	assert(received[4].action == FLUSH_ACTION && received[5].word[0] == 3);
+	assert(received[6].word[0] == 99 && received[6].accurancy == 3);
+	unit.time_stamp = INT64_MAX;
+	assert(decode(&unit,&ev,1) == -ERANGE);
+	unit.time_stamp = UINT64_MAX;
+	assert(decode(&unit,&ev,0) == -ERANGE);
+	mode = BAD_DATA;
+	client.push(NULL,44*35,13000000000ULL,ticks);
+	run(&nano.work);
+	assert(error == -EIO && faults == 1);
+	j10_nanohub_stop(&dev);
+}
+static void verify_controls(void)
+{
+	struct hf_device *hf = &nano.hf;
+	s32 config[8] = { 4, 5, 6, 7, 8, 9, 10, 11 };
+	init();
+	assert(!j10_nanohub_start(&dev,&owner));
+	assert(hf->enable(hf,0,1) == -ENODEV && hf->batch(hf,1,-1,0) == -EINVAL);
+	assert(hf->batch(hf,1,1,0) == -ERANGE);
+	assert(!hf->batch(hf,1,10000000,20000000) && !requests);
+	assert(!hf->enable(hf,1,1));
+	assert(last[26] == 1 && last[27] == CONFIG_CMD_ENABLE && get_unaligned_le32(last+22) == 102400);
+	assert(get_unaligned_le32(last+14) == 20000000 && consumed == requests*2);
+	assert(!hf->flush(hf,1) && last[27] == CONFIG_CMD_FLUSH);
+	assert(!hf->calibration(hf,1) && last[27] == CONFIG_CMD_CALIBRATE);
+	assert(!hf->selftest(hf,1) && last[27] == CONFIG_CMD_SELF_TEST);
+	assert(!hf->rawdata(hf,4,1));
+	assert(!hf->config_cali(hf,1,config) && last[9] == 48 && !memcmp(last+30,config,28));
+	assert(hf->config_cali(hf,4,config) == -EMSGSIZE);
+	assert(hf->config_cali(hf,2,config) == -EMSGSIZE);
+	assert(!hf->batch(hf,8,10000000,0) && !hf->enable(hf,8,1));
+	assert(get_unaligned_le32(last+22) == SENSOR_RATE_ONCHANGE);
+	mode = REJECT;
+	assert(hf->batch(hf,1,20000000,0) == -EREMOTEIO && nano.sensor[1].rate == 102400);
+	mode = BUSY;
+	assert(hf->enable(hf,1,0) == -EBUSY && nano.sensor[1].enabled);
+	mode = NACK;
+	assert(hf->enable(hf,1,0) == -EREMOTEIO && nano.sensor[1].enabled);
+	mode = OK;
+	assert(!hf->enable(hf,1,0) && !nano.sensor[1].enabled);
+	assert(hf->flush(hf,1) == -EINVAL && !faults);
+	j10_nanohub_stop(&dev);
+}
+int main(void)
+{
+	u8 b[130];
+	for (unsigned int i=0; i<sizeof(b); i++)
+		b[i] = i*9+117;
+	for (unsigned int i=0; i<=128; i++)
+		assert(packet_crc(b+1,i) == reference(b+1,i));
+	verify_filter();
+	verify_stream();
+	verify_controls();
+	for (int i= DIRECT; i <= BAD_LEN; i++) {
+		init();
+		assert(!j10_nanohub_start(&dev,&owner));
+		mode = i;
+		struct hf_device *hf = &nano.hf;
+		assert(!hf->batch(hf,1,20000000,0));
+		int ret = hf->enable(hf,1,1);
+		assert(requests == 1 && consumed == (i == DOUBLE_ACK ? 2u : 1u));
+		if (i == DIRECT) {
+			assert(!ret && nano.sensor[1].enabled && !faults);
+			assert(!hf->flush(hf,1) && !hf->enable(hf,1,0));
+			assert(!nano.sensor[1].enabled && consumed == 3 && !faults);
+		} else if (i == DIRECT_NEG) {
+			assert(ret == -EREMOTEIO && !nano.sensor[1].enabled && !faults);
+		} else {
+			assert(ret == -EPROTO && !nano.sensor[1].enabled && faults == 1);
+		}
+		j10_nanohub_stop(&dev);
+	}
+	puts("CHRE direct WRITE, ACK plus WRITE, negative status, unknown reply, double ACK and length guards passed");
+	const int result[] = {0,-ENODEV,-ETIMEDOUT,-EPROTO,0,-ENOMEM,-EBUSY};
+	for (unsigned int i=0;i<ARRAY_SIZE(result);i++) {
+		init();
+		mode = i;
+		assert(j10_nanohub_start(&dev,&owner) == result[i]);
+		if (mode == PARTIAL)
+			assert(nano.hf.support_size == 1 && present(5) && !present(1));
+		j10_nanohub_stop(&dev);
+	}
+	for (int i=NO_ACK;i<=BAD_CRC;i++) {
+		init();
+		assert(!j10_nanohub_start(&dev,&owner));
+		mode = i;
+		int ret = nano.hf.enable(&nano.hf,1,1);
+		assert(ret == (i == NO_ACK ? -ETIMEDOUT : -EBADMSG));
+		assert(faults == 1 && error == ret && !nano.sensor[1].enabled);
+		j10_nanohub_stop(&dev);
+	}
+	init();
+	rate = 26000000;
+	assert(j10_nanohub_start(&dev,&owner) == -ERANGE);
+	rate = 13000000;
+	assert(!j10_nanohub_start(&dev,&owner));
+	for (int i=0;i<66;i++)
+		client.push(NULL,0,13000000000ULL,ticks);
+	assert(faults == 1 && error == -ENOBUFS);
+	j10_nanohub_stop(&dev);
+	init();
+	assert(!j10_nanohub_start(&dev,&owner));
+	mode = SYNC_ERR;
+	run(&nano.sync.work);
+	assert(faults == 1 && error == -EPIPE && !nano.sync.work.pending);
+	j10_nanohub_stop(&dev);
+	assert(!registered && !booted && !nano.pdev);
+	puts("Nanohub discovery, 129 stock CRC vectors, CHRE controls, timestamps, 35 samples, overflow and teardown passed");
+}

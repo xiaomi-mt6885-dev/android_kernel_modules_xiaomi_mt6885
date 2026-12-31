@@ -1,0 +1,117 @@
+/* Drives the clock functions through core_start, with simulated TOP ABIST. */
+static u32 meter[1024], analog[1024], expected[3];
+static enum { FM_OK, FM_DENY, FM_TIMEOUT, FM_FAST, FM_RETRY, FM_EMPTY,
+	      FM_LOW, FM_HIGH, FM_BAD_READBACK, FM_ZERO_TRIM, FM_STUCK_CLK } fm_mode;
+static int claims, drops, triggers, active, waits, oscillators, changed;
+static bool own;
+
+static void setup_meter(void)
+{
+	memset(meter, 0, sizeof(meter));
+	memset(analog, 0, sizeof(analog));
+	meter[FM_DEBUG/4] = 0xaa12cdef;
+	meter[FM_MISC/4] = 0xf3000042;
+	analog[OSC2_CON0/4] = 0x872;
+	analog[OSC2_CON1/4] = 0x3002;
+	analog[OSC2_CON2/4] = 0xffffc;
+	clkctrl[0] = 0x100;
+	clkctrl[4/4] = 0;
+	clkctrl[0x5c/4] = 0;
+	clkctrl[0x6c/4] = 0x100;
+	expected[0] = 15;
+	expected[1] = 62;
+	expected[2] = 121;
+	claims = drops = triggers = active = waits = oscillators = changed = 0;
+	own = false;
+	fm_mode = FM_OK;
+}
+
+static int claim_meter(void *priv)
+{
+	assert(priv == bank && !irq_mask && requests == 1 && enabled == 1);
+	assert(!own && !released && !hub.link && !loader_used);
+	assert(readl(R_CORE0_SW_RSTN_SET) && readl(R_CORE1_SW_RSTN_SET));
+	claims++;
+	if (fm_mode == FM_DENY)
+		return -EBUSY;
+	own = true;
+	return 0;
+}
+
+static void release_meter(void *priv)
+{
+	assert(priv == bank && own && !released && !irq_mask && !hub.link);
+	assert(meter[FM_DEBUG/4] == 0xaa12cdef && meter[FM_MISC/4] == 0xf3000042);
+	assert(analog[OSC2_CON0/4] == 0x872 && analog[OSC2_CON1/4] == 0x3002 &&
+	       analog[OSC2_CON2/4] == 0xffffc);
+	if (changed) {
+		assert(!meter[SCP_FM_CTRL/4]);
+		assert(!clkctrl[4/4] && !clkctrl[0x5c/4]);
+		assert(clkctrl[0x6c/4] == 0x100);
+	}
+	own = false;
+	drops++;
+}
+
+static void delay(unsigned int us)
+{
+	assert(own && (us == 10 || us == 50 || us == 150));
+	if (us == 150)
+		oscillators++;
+	if (us == 10) {
+		assert(active);
+		waits++;
+		if (fm_mode != FM_TIMEOUT) {
+			meter[SCP_FM_CTRL/4] = BIT(12);
+			active = 0;
+		}
+	}
+}
+
+static void write_meter(u32 value, void *p)
+{
+	assert(own && !released && !irq_mask);
+	changed++;
+	if (p == &meter[SCP_FM_CTRL/4]) {
+		assert(value == 0 || value == 0x1000 || value == 0x1010);
+		if (value == 0)
+			active = 0;
+		if (value == 0x1010) {
+			assert(meter[SCP_FM_CTRL/4] == 0x1000);
+			assert(meter[FM_DEBUG/4] == ((0xaa12cdef & 0xffc0fffc) | (36 << 16)));
+			assert(meter[FM_MISC/4] == 0x03000042);
+			int idx = oscillators - 1;
+			assert(idx >= 0 && idx < 3);
+			assert((analog[OSC2_CON0/4] & ~0x7fU) == (j10_osc[idx].con0 & ~0x7fU));
+			assert(analog[OSC2_CON1/4] == j10_osc[idx].con1 && analog[OSC2_CON2/4] == 0x43);
+			assert((clkctrl[4/4] & 2) && (clkctrl[0x5c/4] & 2) && !(clkctrl[0x6c/4] & BIT(5)));
+			int trim = analog[OSC2_CON0/4] & 127;
+			int desired = (int)expected[idx];
+			if (fm_mode == FM_ZERO_TRIM)
+				desired = 0;
+			int khz = (int)j10_osc[idx].mhz * 1000 + (trim - desired) * 1000;
+			if (fm_mode == FM_LOW)
+				khz = 110000;
+			if (fm_mode == FM_HIGH)
+				khz = 500000;
+			meter[FM_COUNT/4] = fm_mode == FM_EMPTY ? 0 :
+				(u32)((khz * 1024ULL + 52000)/104000);
+			triggers++;
+			if (fm_mode == FM_FAST || (fm_mode == FM_RETRY && triggers == 1))
+				value &= ~BIT(4);
+			else
+				active = 1;
+		}
+	} else if (p == &analog[OSC2_CON1/4] && fm_mode == FM_BAD_READBACK && oscillators == 1 &&
+		   value == 0x2900) {
+		value ^= 4;
+	} else if (p == &clkctrl[0x5c/4] && fm_mode == FM_STUCK_CLK) {
+		value &= ~2U;
+	} else {
+		assert(p == &meter[FM_DEBUG/4] || p == &meter[FM_MISC/4] ||
+		       p == &analog[OSC2_CON0/4] || p == &analog[OSC2_CON1/4] ||
+		       p == &analog[OSC2_CON2/4] || p == &clkctrl[4/4] ||
+		       p == &clkctrl[0x5c/4] || p == &clkctrl[0x6c/4]);
+	}
+	*(u32 *)p = value;
+}

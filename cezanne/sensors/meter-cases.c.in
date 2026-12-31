@@ -1,0 +1,99 @@
+#define use_meter() do { \
+	setup(); client.claim_meter = claim_meter; client.release_meter = release_meter; \
+	memset(client.trims, 0, sizeof(client.trims)); \
+} while (0)
+	reject(client.claim_meter = claim_meter, -EINVAL);
+	reject(client.release_meter = release_meter, -EINVAL);
+	reject(client.claim_meter = claim_meter; client.release_meter = release_meter, -EINVAL);
+#define blocked(test, error) do { use_meter(); test; \
+	assert(j10_scp_core_start(&dev, &client) == (error)); \
+	assert(!released && !loader_used && !changed && !own && !groups && !irq_mask); \
+} while (0)
+	blocked(sram[2] = 0, -ENOEXEC);
+	assert(!claims && !drops);
+	blocked(bank[2].set = 1, -EBUSY);
+	assert(!claims && !drops);
+	blocked(fm_mode = FM_DENY, -EBUSY);
+	assert(claims == 1 && !drops);
+	blocked(meter[SCP_FM_CTRL/4] = BIT(12), -EBUSY);
+	assert(claims == 1 && drops == 1);
+	blocked(clkctrl[0] = BIT(10), -EBUSY);
+	blocked(clkctrl[4/4] = BIT(1), -EBUSY);
+	blocked(clkctrl[0x5c/4] |= 2, -EBUSY);
+	blocked(clkctrl[0x6c/4] |= BIT(6), -EBUSY);
+	assert(!claims && !drops);
+	const int errors[] = {0, 0, -ETIMEDOUT, -EIO, 0, -EIO, -ERANGE, -ERANGE, -EIO,
+			      -ERANGE, -EIO};
+	for (int i = FM_TIMEOUT; i <= FM_STUCK_CLK; i++) {
+		use_meter();
+		fm_mode = i;
+		assert(j10_scp_core_start(&dev, &client) == errors[i]);
+		assert(!own && !active && claims == 1 && drops == 1);
+		if (i == FM_RETRY) {
+			assert(released && cali == 3 && waits == triggers-1);
+			j10_scp_core_stop(&dev);
+		} else {
+			assert(!released && !irq_mask && !loader_used && !hub.link);
+		}
+		if (i == FM_TIMEOUT)
+			assert(waits == 30 && triggers == 1);
+		if (i == FM_FAST)
+			assert(!waits && triggers == 2);
+	}
+	for (int i = 1; i <= 127; i++) {
+		use_meter();
+		expected[0] = i;
+		expected[1] = 128 - i;
+		expected[2] = 1 + i * 53 % 127;
+		assert(!j10_scp_core_start(&dev, &client));
+		assert(!own && !active && claims == 1 && drops == 1 && oscillators == 3);
+		assert(cali == 3 && waits == triggers);
+		for (int j = 0; j < 3; j++)
+			assert(scp.client.trims[j] == expected[j] && !client.trims[j]);
+		j10_scp_core_stop(&dev);
+	}
+	puts("ABIST 36, 3 x 127 ULPOSC2 trims, exclusive claims, busy clocks, retry, 300us timeout and register restore passed");
+
+	u8 trims[3] = { 200, 200, 200 };
+
+	use_meter();
+	assert(j10_scp_core_calibrate(&dev, &client, trims) == -EINVAL);
+	client.prepare_sshub = true;
+	assert(j10_scp_core_calibrate(&dev, &client, NULL) == -EINVAL);
+	assert(j10_scp_core_start(&dev, &client) == -EAGAIN);
+	assert(!writes && !groups && !claims);
+	for (int i = 0; i < 4; i++) {
+		use_meter();
+		client.prepare_sshub = true;
+		if (i == 1)
+			fm_mode = FM_DENY;
+		if (i == 2)
+			supply_error = -EIO;
+		if (i == 3)
+			fm_mode = FM_TIMEOUT;
+		const int rc[] = {0, -EBUSY, -EIO, -ETIMEDOUT};
+
+		/* No stale successful calibration across failed reprobes. */
+		calibration_passed = true;
+		assert(j10_scp_core_calibrate(&dev, &client, trims) == rc[i]);
+		assert(!released && !loader_used && !irq_mask && !hub.link && !groups);
+		assert(!requests && !enabled && !own && !cali && !spm);
+		assert(!core0[0x44/4] && !core0[0x48/4] && fifo[0] == 0xa5a5a5a5);
+		assert(top.value[CLK_CFG_0] == BIT(23));
+		if (i) {
+			assert(!calibration_passed && trims[0] == 200);
+			assert(j10_scp_core_start(&dev, &client) == -EAGAIN);
+		} else {
+			assert(calibration_passed && claims == 1 && drops == 1);
+			assert(trims[0] == 15 && trims[1] == 62 && trims[2] == 121);
+			setup_meter();
+			assert(!j10_scp_core_start(&dev, &client));
+			assert(!calibration_passed && claims == 1 && drops == 1);
+			assert(released && loader_used && cali == 3 && hub.link && irq_mask);
+			assert(j10_scp_core_calibrate(&dev, &client, trims) == -EBUSY);
+			j10_scp_core_stop(&dev);
+			assert(j10_scp_core_calibrate(&dev, &client, trims) == -EALREADY);
+			memset(trims, 200, sizeof(trims));
+		}
+	}
+	puts("Cold calibration, no reset release, repeat measurement, restore fault, stale approvals and one-shot session passed");

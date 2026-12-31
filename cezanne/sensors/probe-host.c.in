@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Execute the same bounded event probe against a simulated manager. */
+#include <assert.h>
+#include <stdarg.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+static int hf_open(const char *name, int flags);
+static int hf_ioctl(int fd, unsigned long op, void *buf);
+static ssize_t hf_write(int fd, const void *buf, size_t bytes);
+static ssize_t hf_read(int fd, void *buf, size_t bytes);
+static int hf_poll(struct pollfd *p, nfds_t n, int timeout);
+static int hf_close(int fd);
+#define main probe
+#define open hf_open
+#define ioctl hf_ioctl
+#define write hf_write
+#define read hf_read
+#define poll hf_poll
+#define close hf_close
+@PROBE@
+#undef main
+static int type, enabled, flushed, sent, disabled, quiet;
+static enum { OK, EMPTY, STALE, STATIC_SAMPLE, TRUNCATED, NO_FLUSH, TIMED_OUT } scenario;
+static int hf_open(const char *name, int flags)
+{
+	assert(!strcmp(name, "/dev/hf_manager"));
+	assert(flags == ((type ? O_RDWR : O_RDONLY) | O_CLOEXEC));
+	enabled = flushed = sent = disabled = 0;
+	return 5;
+}
+static int hf_ioctl(int fd, unsigned long op, void *buf)
+{
+	struct ioctl_packet *p = buf;
+	assert(fd == 5);
+	if (op == HF_MANAGER_REQUEST_READY_STATUS)
+		p->status = scenario != EMPTY;
+	else if (op == HF_MANAGER_REQUEST_REGISTER_STATUS)
+		p->status = scenario != EMPTY && p->sensor_type == (type ?: 1);
+	else {
+		assert(op == HF_MANAGER_REQUEST_SENSOR_INFO);
+		struct sensor_info info = { p->sensor_type, 1000, "imu", "mtk" };
+		memcpy(p->byte, &info, sizeof(info));
+	}
+	return 0;
+}
+static ssize_t hf_write(int fd, const void *buf, size_t bytes)
+{
+	const struct hf_manager_cmd *c = buf;
+	assert(fd == 5 && bytes == sizeof(*c) && c->sensor_type == type && type);
+	if (c->action == HF_MANAGER_SENSOR_ENABLE) {
+		assert(!enabled && c->delay == (vector(type) ? 20000000 : 100000000) && !c->latency);
+		enabled++;
+	} else if (c->action == HF_MANAGER_SENSOR_FLUSH) {
+		assert(enabled && !flushed && sent == (vector(type) ? 16 : 1));
+		flushed++;
+	} else {
+		assert(enabled && !disabled && c->action == HF_MANAGER_SENSOR_DISABLE);
+		enabled = 0;
+		disabled++;
+	}
+	return 0;
+}
+static int hf_poll(struct pollfd *p, nfds_t n, int timeout)
+{
+	assert(n == 1 && p->fd == 5 && p->events == POLLIN && timeout <= 3000 && timeout > 0);
+	p->revents = POLLIN;
+	return scenario != TIMED_OUT && !(scenario == NO_FLUSH && flushed);
+}
+static ssize_t hf_read(int fd, void *buf, size_t bytes)
+{
+	struct hf_manager_event *e = buf;
+	assert(enabled && fd == 5 && bytes == sizeof(*e) * 16);
+	memset(buf, 0, bytes);
+	e->sensor_type = type;
+	if (flushed) {
+		e->action = FLUSH_ACTION;
+		return sizeof(*e);
+	}
+	assert(sent < 16);
+	e->action = DATA_ACTION;
+	e->timestamp = scenario == STALE ? 1 : 20000000 * (sent + 1);
+	e->word[2] = scenario == STATIC_SAMPLE ? 9800 : 9800 + sent;
+	sent++;
+	return sizeof(*e) - (scenario == TRUNCATED);
+}
+static int hf_close(int fd)
+{
+	assert(fd == 5 && !enabled);
+	assert(disabled == (type && scenario != EMPTY));
+	return 0;
+}
+int main(void)
+{
+	const int targets[] = { 0, SENSOR_TYPE_ACCELEROMETER, SENSOR_TYPE_GYROSCOPE, SENSOR_TYPE_MAGNETIC_FIELD,
+				SENSOR_TYPE_LIGHT, SENSOR_TYPE_LUX_B, SENSOR_TYPE_PROXIMITY };
+	char *names[] = { NULL, "accel", "gyro", "mag", "light", "luxb", "prox" };
+	int out = dup(STDOUT_FILENO);
+	quiet = openat(AT_FDCWD, "/dev/null", O_WRONLY);
+	int err = dup(STDERR_FILENO);
+	assert(quiet >= 0 && out >= 0 && err >= 0);
+	assert(dup2(quiet, STDOUT_FILENO) >= 0 && dup2(quiet, STDERR_FILENO) >= 0);
+	for (int t = 0; t < 7; t++) {
+		type = targets[t];
+		for (scenario = OK; scenario <= (type ? TIMED_OUT : EMPTY); scenario++) {
+			char *av[] = {"hf-probe", names[t], NULL};
+			int ok = scenario == OK || (!vector(type) && (scenario == STALE || scenario == STATIC_SAMPLE));
+			assert(probe(type ? 2 : 1, av) == !ok);
+		}
+	}
+	assert(dup2(out, STDOUT_FILENO) >= 0 && dup2(err, STDERR_FILENO) >= 0);
+	puts("HF probe enumeration, 3 vector sensors, light, luxb, proximity, timestamp, sample variation, flush and disable passed");
+	return 0;
+}
