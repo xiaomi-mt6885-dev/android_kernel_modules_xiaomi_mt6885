@@ -20,9 +20,13 @@ parser.add_argument('--peripherals', action='store_true',
                     help='Use the J10 SPI1/VFP and camera I2C build')
 parser.add_argument('--goodix', action='store_true',
                     help='Load the J10 Goodix driver with the matching ISEE module')
+parser.add_argument('--fan53870', action='store_true',
+                    help='Load the J10 camera regulators on I2C7')
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
 parser.add_argument('--reboot', action='store_true', help='Load the J10 fastboot notifier after the RTC')
 args = parser.parse_args()
+if args.fan53870 and not args.peripherals:
+    parser.error('--fan53870 requires --peripherals for I2C7 and GPIO134')
 if args.goodix and not args.peripherals:
     parser.error('--goodix requires --peripherals for SPI1 and VFP')
 g, out, src = args.gki, args.out, args.backups
@@ -265,27 +269,17 @@ for md_node in ('/mddriver', '/dpmaif@10014000', '/ap_ccif0@10209000'):
 if args.peripherals:
     from spi.dt import patch as add_spi, verify as verify_spi
     add_spi(dt)
+    # Keep LK and host libfdt from conflating reset_active with the
+    # GPIO134 unit-address node when adding the Goodix overlay.
+    from camera import fan_dt
+    fan_dt.prepare_base(dt)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
 merged = out / 'merged.dtb'
 sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
 if args.peripherals:
-    from camera import fan_dt
-    # LK applies the overlay to the packaged base. Detect the actual conflict
-    # on a trial merge, edit only the base and repeat the merge to verify it.
-    if fan_dt.check(merged):
-        def touch_reset_state():
-            return [sp.check_output(['fdtget', '-tx', merged, node, prop]) for node, prop in (
-                (fan_dt.TOUCH, 'pinctrl-0'), (fan_dt.TOUCH, 'goodix,reset-gpio'),
-                (fan_dt.PIN + '/pins_cmd_dat', 'pinmux'), (fan_dt.PIN, 'phandle'))]
-        touch_reset = touch_reset_state()
-        remove(fan_dt.FAN, 'pinctrl-0 pinctrl-names')
-        sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
-        if fan_dt.check(merged):
-            raise ValueError('Overlay restores the conflicting FAN53870 reset')
-        if touch_reset_state() != touch_reset:
-            raise ValueError('Touch reset changed after removing the FAN pinctrl reference')
+    fan_dt.check(merged)
     verify_spi(merged)
     for bus, (path, index) in camera_buses.items():
         def read_hex(prop):
@@ -381,6 +375,8 @@ if args.goodix:
     graphics += b'j10-goodix\n'
 if args.hall:
     graphics = graphics.rstrip() + b'\nj10-akm09970\n'
+if args.fan53870:
+    graphics = graphics.rstrip() + b'\ncez-fan53870\n'
 modem = []
 if args.modem:
     modem = Path(__file__).with_name('modem.load').read_text().split()
@@ -446,6 +442,9 @@ if args.goodix:
         assert b'j10_teei_goodix_detected' in actual[f'lib/modules/{name}.ko'][1]
 if args.hall:
     assert order.index('i2c-mt65xx') < order.index('j10-akm09970')
+if args.fan53870:
+    assert order.index('i2c-mt65xx') < order.index('gt9896') < order.index('cez-fan53870')
+    assert actual['lib/modules/cez-fan53870.ko'][1] == (out / 'ko/cez-fan53870.ko').read_bytes()
 if modem:
     assert order[-len(modem):] == modem
     assert order.index('j10-auxadc') < order.index('ccci_auxadc')

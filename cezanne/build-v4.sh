@@ -45,14 +45,16 @@ mv "$OUT/v4-current" "$OUT/v4-base"
 bash cezanne/spi/build.sh
 bash cezanne/fingerprint/build.sh
 bash cezanne/akm/build.sh
+CAMERA_OUT="$OUT/camera" bash cezanne/camera/build.sh
 bash cezanne/modem.sh
 
 # Use the SPI1 regulator and the ISEE variant built together with Goodix.
 cp "$OUT/spi067/ko/"{mt6360-regulator,j10-spi1}.ko "$OUT/ko/"
 cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
+cp "$OUT/camera/cez-fan53870.ko" "$OUT/ko/"
 cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
 python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
-    --peripherals --goodix --hall --reboot --modem "$MD_OUT/ko"
+    --peripherals --goodix --hall --fan53870 --reboot --modem "$MD_OUT/ko"
 (
     cd "$OUT"
     sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS
