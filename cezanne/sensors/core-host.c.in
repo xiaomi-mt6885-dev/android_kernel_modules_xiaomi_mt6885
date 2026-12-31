@@ -183,6 +183,7 @@ static void writel(u32 value, void *p)
 		assert(irq_mask == 0x1e && !released && value == 1);
 		assert(readl(DRAM_RESV_ADDR_REG) == share && readl(DRAM_RESV_SIZE_REG) == 3 * SZ_1M);
 		released++;
+		core0[0] = core0[1] = core1[0] = core1[1] = 0xff01;
 		core0[0x70/4] = core1[0x70/4] = B_CORE_HALT;
 	} else if (p == R_CORE0_SW_RSTN_SET || p == R_CORE1_SW_RSTN_SET) {
 		assert(!irq_mask && released && !hub.link && value == 1);
@@ -396,6 +397,39 @@ int main(void)
 	preboot(bank[2].set = 1, -EBUSY);
 	preboot(bank[4].clr = 1, -EBUSY);
 	@METER_CASES@
+	setup();
+	assert(j10_scp_core_sleep(&dev, true) == -ENODEV);
+	assert(!j10_scp_core_start(&dev, &client));
+	assert(j10_scp_core_sleep(&other, true) == -ENODEV);
+	mode = SMC_FAIL;
+	assert(j10_scp_core_sleep(&dev,true) == -EIO);
+	assert(!scp.suspended && requests && irq_mask == 0x1e && scp.calibrated);
+	mode = GOOD;
+	clkctrl[0] = 0x100;
+	assert(j10_scp_core_sleep(&dev,true) == -EBUSY);
+	assert(!scp.suspended && requests && irq_mask == 0x1e && scp.calibrated);
+	clkctrl[0] = 0x402;
+	for (int t = 0; t < 16; t++) {
+		assert(!j10_scp_core_sleep(&dev,true) && !j10_scp_core_sleep(&dev,true));
+		assert(!requests && !irq_mask && !scp.calibrated && scp.suspended);
+		assert(awake(NULL) == -EAGAIN);
+		mode = SMC_FAIL;
+		assert(j10_scp_core_sleep(&dev,false) == -EIO);
+		assert(!requests && !irq_mask && !scp.calibrated && scp.suspended);
+		mode = GOOD;
+		assert(!j10_scp_core_sleep(&dev,false) && !j10_scp_core_sleep(&dev,false));
+		assert(requests && irq_mask == 0x1e && scp.calibrated && !scp.suspended);
+	}
+	assert(!j10_scp_core_sleep(&dev,true));
+	core0[1] = 0xff00;
+	assert(j10_scp_core_sleep(&dev,false) == -EHOSTDOWN && !scp.calibrated);
+	j10_scp_core_stop(&dev);
+	setup();
+	assert(!j10_scp_core_start(&dev, &client));
+	assert(!j10_scp_core_sleep(&dev,true));
+	j10_scp_core_stop(&dev);
+	assert(!irq_mask && !groups && !requests && !enabled);
+	puts("16 core PM cycles, busy clock, reference release/acquire failure, retention loss and suspended stop passed");
 	const int status[] = {0, 0, -EIO, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -ETIMEDOUT,
 			      -EHOSTDOWN, -EPROTO, -ETIMEDOUT, -ETIMEDOUT, -EREMOTEIO, -EPROTO};
 	for (int i = 0; i < ARRAY_SIZE(status); i++) {

@@ -29,6 +29,7 @@ struct j10_scp_link {
 };
 
 int j10_scp_hub_start(const struct j10_scp_link *link);
+void j10_scp_hub_drain(void);
 void j10_scp_hub_stop(const struct j10_scp_link *link);
 /* Return the consumed IRQ mask. IRQ status is supplied by the core. */
 u32 j10_scp_hub_irq(unsigned int mbox, u32 status);

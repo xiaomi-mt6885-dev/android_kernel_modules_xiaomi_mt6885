@@ -102,6 +102,16 @@ void j10_scp_hub_stop(const struct j10_scp_link *link)
 }
 EXPORT_SYMBOL_GPL(j10_scp_hub_stop);
 
+/* The core first closes the awake gate. Wait for any current transfer,
+ * including its final unlock, before disabling mailbox IRQs.
+ */
+void j10_scp_hub_drain(void)
+{
+	mutex_lock(&tx_lock);
+	mutex_unlock(&tx_lock);
+}
+EXPORT_SYMBOL_GPL(j10_scp_hub_drain);
+
 static bool ready(void)
 {
 	return hub.scp_ready && hub.chre_ready;

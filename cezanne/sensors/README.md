@@ -64,10 +64,10 @@ python3 cezanne/sensors/check.py --require-supply "$out/power078.dtb"
   SSHUB request under the conditions below. Neither probe starts SCP.
   They bind the same node, so use only one at a time. Both require
   explicit loading and have no dependency on the other modules.
-* `j10-scp-owner.ko` binds the same node for a bounded post-boot test.
-  It also requires explicit loading. It exercises clock, PMIC and cold
-  loader checks, serializes the meter and starts a single sensor session
-  only if requested after a successful calibration-only test.
+* `j10-scp-owner.ko` binds the same node and starts the SCP after
+  two successful cold checks and oscillator calibrations. It keeps
+  the system awake during startup and releases its wake source when
+  startup finishes. Loading this module changes hardware.
 
 ## Platform probe and transient supply test
 
@@ -110,49 +110,73 @@ reported chip 0x5930, old selector 400000 uV, and initial OP_MODE, OP_EN
 and OP_CFG values of 0x7fff, 0x8000 and 0. The test obtained
 `verify=0 buck=0x1c1 sram=0 mode=0 restore=0`.
 
-## Post-boot owner
+## Enabling automatic startup
 
-Use the eight modules from one build. Do not autoload the owner or add
-it to the boot list. After testing the dedicated rail and verifying
-restoration, unload the platform and power-test probes. The following
-order satisfies the symbol dependencies.
+Build with `J10_SENSOR_HUB=1 bash cezanne/build-v4.sh` from the modules
+checkout. This adds the six modules below to the early load list via
+`--sensor-hub --scp-supply`. The J10 vendor init.sensor_2_0.rc sets
+system:system 0660 on /dev/hf_manager at post-fs-data. No additional
+Android init script is required. The option defaults to off while
+system sleep and calibration remain under test.
 
-1. Load `hf_manager.ko`, `j10-scp-memory.ko`, `j10-scp-hub.ko`,
-   `j10-scp-core.ko` and `j10-nanohub.ko`. Loading the manager
-   publishes an empty manager before discovery.
-2. Load `j10-scp-owner.ko` without arguments. This changes hardware.
-   A wakeup source keeps the AP awake. A managed PMIC link orders
-   supplier removal. The owner validates the same passive checks,
-   reserves the ULPOSC2 registers and checks the cold-reset state
-   through the core after requesting SSHUB and 26 MHz. It requires
-   the boot-only `cez-mfg` driver to have bound `/gpufreq` and holds
-   its device lock across the frequency measurements. This excludes
-   the direct TOP writer in the GPU probe. It reserves the TOP meter
-   registers exclusively and checks meter and clock status. There is
-   no coordination with unknown out-of-tree raw MMIO writers. Re-audit
-   any additional frequency-meter users before loading this owner.
-3. Check for `SCP calibration=0`, three nonzero trims and `started=0`
-   in the kernel log. The calibration path never releases core reset,
-   enables a mailbox IRQ, publishes shared RAM or sends an IPI. The
-   core records success only after clock and supply cleanup. Any error
-   requires investigation. A failed probe can surface as ENODEV at
-   module insertion, so retain the earlier kernel diagnostics.
-4. For a separate active hardware trial, remove only the owner and
-   load it with `start=1`. The core requires and consumes a successful
-   calibration-only check in this boot, then repeats the cold checks
-   and measurement. On success `SCP session started` marks the start
-   of a 120 s window for event tests. The owner holds a wakeup source
-   and rejects system suspend during that window.
-5. A fault queues an asynchronous stop. The timeout, owner removal and
-   system shutdown all use the same serialized stop path. Removal drains
-   queued stop work after the producers have stopped. Once reset has
-   been released, leave the core loaded until a reboot. A warm restart
-   is unsupported, including after a failed startup.
+The owner takes the GPU device lock to serialize against the boot-only
+cez-mfg TOP writer, requests the meter registers exclusively, and
+reserves ULPOSC2 for the owner's lifetime. Recheck any new TOP writers.
+A managed device link orders the owner before PMIC removal.
+
+## Dependencies and first run
+
+The automatic owner targets the same J10 board, 4K GKI and SCP bootloader
+as the manual test. A fresh cold boot must have supplied the 4 MiB
+firmware mblock, the 3 MiB SCP share and the dedicated MT6359P SSHUB
+supply. Load the following six modules in order from a single build
+after the GPU and PMIC drivers. Omit the separate platform and transient
+rail test modules. Keep the manual and automatic modules separate.
+
+1. hf_manager.ko
+2. j10-scp-memory.ko
+3. j10-scp-hub.ko
+4. j10-scp-core.ko
+5. j10-nanohub.ko
+6. j10-scp-owner.ko
+
+Loading the owner is the explicit startup trigger. It takes no parameters.
+The optional v4 boot list uses this order. The owner uses a normal platform probe, so deferred binding
+can complete after initial registration. Require the kernel message
+`SCP auto ready` before evaluating success. Check for supply and clock
+failures even when insmod succeeded. Never retry a released loader by
+unloading and reloading the core. Recover with a fresh boot instead.
+
+## Power and synchronization
+
+The owner holds its wake source only across the automatic calibration
+and startup sequence. The initial calibration must succeed and restore
+SSHUB before a second calibration and cold start. There is no 120 second
+timeout. Fault teardown runs once on the freezable system workqueue.
+
+Suspend serializes full CHRE transactions and raw sensor requests,
+pauses time synchronization and stops processing queued FIFO work.
+A full frozen reader is bounded during suspend. A failed drain tears
+down the session. The core closes the awake gate, drains transmitters,
+masks and synchronizes the four mailbox IRQs and checks the calibrated
+clock. It releases its 26 MHz SMC vote only after successful quiescence.
+A rejected suspend restores the previous active state.
+
+SSHUB, the prepared reference parent, the shared memory mapping and
+firmware stay owned across sleep. Resume reacquires the SMC vote, checks
+both reset aliases and the published DRAM reservation, then enables
+mailbox IRQs. It resets the timestamp filter and synchronizes AP time
+before re-enabling controls, replaying pending FIFO notifications and
+restarting periodic synchronization. A failed resume is a fault. There
+is no warm reload or automatic fallback to another firmware. The current
+prototype retains the 26 MHz vote while the AP is awake. A failed
+reacquisition during teardown falls back to the prepared CCF parent.
+This rare hardware error path and firmware retention need board testing.
 
 ## Core and consumer contract
 
 1. A caller bound to the SCP platform device must hold the MT6359 PMIC,
-   keep the AP awake and serialize probe and remove. Supply this unit's
+   keep the AP awake during startup and serialize probe and remove. Supply this unit's
    three measured ULPOSC2 trims for 196, 280 and 360 MHz or set all
    three to zero and provide both `claim_meter` and `release_meter`.
    With `prepare_sshub` the measurement callbacks are mandatory.
@@ -298,8 +322,9 @@ I/O failures, four readback mismatches and restoration. The core
 test simulates ABIST 36 for each of the 127 valid trim codes at each
 frequency, busy clocks, retries, a 300 us timeout and register restore.
 The owner test covers meter conflicts, partial acquisition rollback,
-a startup fault, calibration-only cleanup, suspended-state rejection,
-the time limit and 32 concurrent fault/timeout stops. The core test also
+a startup fault, calibration-only cleanup, wake source release and
+32 concurrent fault and PM races. Simulations cover 16 PM cycles,
+failed reference votes and lost retention. The core test also
 checks the separate calibration gate, failure invalidation, repeat
 measurement and one-shot reset release. The script checks module
 aliases, dependencies and selected imports to guard probe separation.
@@ -317,7 +342,7 @@ ICM40607 accelerometer and gyro, AKM09918 magnetometer, BU27030 light,
 TMD2755 proximity and TSL2540 secondary light. The first accelerometer
 enable failed with EPROTO before the single-frame WRITE changes.
 
-Runtime DVFS, other SCP IRQ consumers, suspend handling, virtual
+Runtime DVFS, other SCP IRQ consumers, wake interrupts, virtual
 sensors, factory configuration and sensor calibration remain open. The standalone Hall sensor on I2C9 uses a separate
 interface. Verify HAL enumeration, timestamped events and suspend/resume
 on hardware before marking any SCP sensor usable.
@@ -345,6 +370,53 @@ vector sensors. Both single zero readings need a stimulus test.
 Secondary light timed out even with the primary light sensor enabled.
 After 120 seconds the session stopped with fault=0, readiness returned
 to zero and SSHUB returned from 575 mV to the 400 mV selector.
-HAL integration, physical calibration,
-automatic boot and suspend/resume remain unverified. This revision
-retains the explicit calibration gate and the 120-second session.
+These results describe the bounded session in 8454934.
+
+## Automatic startup on test 081
+
+After delayed module insertion on 080 the automatic owner remained
+ready for over 240 seconds, including a display sleep and wake cycle.
+All three vector probes passed before and after the cycle. The owner's
+wake source was inactive after startup.
+
+On cold boot 081, trim values were 85/87/86. Both READY handshakes,
+trim sync and FIFO configuration completed before SCP auto ready at
+5.093 seconds. SensorService listed 33 sensors, up from 27. The six
+new handles were visible to the Android NDK sensor event queue.
+
+The following sample used 20 ms vector requests and 100 ms requests
+for the remaining sensors. All six subscriptions were released.
+The delivered events had increasing timestamps for each handle.
+
+| Handle | Sensor | Events in 6.5 seconds | Changes |
+| --- | --- | --- | --- |
+| 1 | Accelerometer | 321 | 320 |
+| 2 | Magnetometer | 325 | 240 |
+| 4 | Gyroscope | 321 | 317 |
+| 5 | Light | 2 | 1 |
+| 8 | Proximity | 2 | 1 |
+| 81 | Secondary light | 0 | 0 |
+
+Physical accuracy, factory calibration and the secondary light sensor
+remain unverified. No wake IRQ policy or runtime DVFS is implemented.
+Active clients may overflow the FIFO during a long sleep. Require a
+system suspend success count increase, both SCP PM callbacks returning
+zero and continued sampling before claiming suspend and resume support.
+The display cycle alone did not increment the system suspend counter.
+
+After the 081 display sleep and wake test the Android queue delivered
+321 accelerometer, 325 magnetometer and 320 gyro events without
+timestamp errors. Ambient light reported 31 lux and proximity reported
+5. The secondary light sensor still produced no events. A telephony
+wake lock remained active during the test.
+
+Build ndk-probe.c with the NDK and run the binary under adb shell.
+
+```sh
+aarch64-linux-android30-clang -Wall -Werror -O2 cezanne/sensors/ndk-probe.c -landroid -o ndk-probe
+adb push ndk-probe /data/local/tmp/
+adb shell 'chmod 755 /data/local/tmp/ndk-probe && /data/local/tmp/ndk-probe'
+```
+
+Exit status zero covers the three continuous sensors. Check the remaining
+event counts separately, since on-change sensors can remain silent.

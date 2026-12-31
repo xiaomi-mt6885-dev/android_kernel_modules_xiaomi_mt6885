@@ -36,7 +36,7 @@ struct delayed_work { struct work_struct work; };
 #define device_is_bound(d) ((d)->bound)
 #define __pm_relax(s) assert((s)->count-- == 1)
 #define __pm_stay_awake(s) assert((s)->count++ == 0)
-#define schedule_work(w) assert(++(w)->queued == 1)
+#define queue_work(q,w) assert(++(w)->queued == 1)
 #define cancel_work_sync(w) ((w)->queued = 0)
 #define cancel_delayed_work_sync(d) ((d)->work.queued = 0)
 #define J10_SESSION_MS 120000
@@ -47,14 +47,6 @@ static struct platform_device dev;
 static struct wakeup_source wake;
 static bool request_mem_region_exclusive(unsigned long, unsigned long, const char *);
 static void release_mem_region(unsigned long, unsigned long);
-static bool schedule_delayed_work(struct delayed_work *d, unsigned int ms)
-{
-	assert(ms == 120000 && !d->work.queued && wake.count == 1);
-	if (mode == 4)
-		return false;
-	d->work.queued = 1;
-	return true;
-}
 @OWNER@
 static struct j10_owner owner;
 static const unsigned long starts_at[] = {0x10000140, 0x1000017c, 0x10000220};
@@ -77,7 +69,7 @@ static void validate(const struct j10_scp_client *c)
 	assert(c->pmic == &pmic && c->prepare_sshub && c->priv == &owner);
 	assert(c->fault == owner_fault && c->claim_meter == claim_meter && c->release_meter == release_meter);
 	assert(!c->trims[0] && !c->trims[1] && !c->trims[2]);
-	assert(wake.count == 1 && owner.awake && !owner.active);
+	assert(wake.count == 1 && !owner.active);
 	assert(!c->claim_meter(c->priv));
 	assert(held == 3 && gpu.locked && c->claim_meter(c->priv) == -EBUSY);
 	c->release_meter(c->priv);
@@ -88,7 +80,7 @@ int j10_scp_core_calibrate(struct platform_device *p, const struct j10_scp_clien
 	assert(p == &dev && trims);
 	validate(c);
 	calibrations++;
-	return mode ? -EIO : 0;
+	return mode == 4 ? -EIO : 0;
 }
 int j10_nanohub_start(struct platform_device *p, const struct j10_scp_client *c)
 {
@@ -103,11 +95,18 @@ int j10_nanohub_start(struct platform_device *p, const struct j10_scp_client *c)
 }
 void j10_nanohub_stop(struct platform_device *p)
 {
-	assert(p == &dev && ++stops == 1 && owner.active && owner.awake && wake.count == 1);
+	assert(p == &dev && ++stops == 1 && owner.active && !wake.count);
+}
+static int suspended;
+int j10_nanohub_sleep(struct platform_device *p, bool suspend)
+{
+	assert(p == &dev && owner.active && !wake.count);
+	suspended = suspend;
+	return 0;
 }
 static void setup(void)
 {
-	assert(!wake.count && !owner.active && !owner.awake && !held && !gpu.locked);
+	assert(!wake.count && !owner.active && !held && !gpu.locked);
 	memset(&owner, 0, sizeof(owner));
 	assert(!pthread_mutex_init(&owner.lock.mu, NULL));
 	owner.gpu = &gpu;
@@ -122,20 +121,20 @@ static void setup(void)
 static void finish(void)
 {
 	owner_remove(&dev);
-	assert(!owner_prepare(&dev.dev));
-	assert(!owner.active && !owner.awake && !wake.count);
-	assert(!owner.timeout.work.queued && !owner.fault.queued);
+	assert(!owner_suspend(&dev.dev) && !owner_resume(&dev.dev));
+	assert(!owner.active && !wake.count && !owner.fault.queued);
 	assert(!gpu.locked && !held && !owner.held);
 	assert(!pthread_mutex_destroy(&owner.lock.mu));
-}
-static void *timeout_work(void *arg)
-{
-	owner_timeout(arg);
-	return NULL;
 }
 static void *fault_work(void *arg)
 {
 	owner_fault_work(arg);
+	return NULL;
+}
+static void *sleep_work(void *arg)
+{
+	assert(!owner_suspend(arg));
+	assert(!owner_resume(arg));
 	return NULL;
 }
 int main(void)
@@ -155,34 +154,30 @@ int main(void)
 		assert(!held && !owner.held && !gpu.locked);
 	}
 	finish();
-	for (mode = 0; mode <= 1; mode++) {
-		setup();
-		assert(owner_run(&owner, &pmic, false) == (mode ? -EIO : 0));
-		assert(!starts && !stops && calibrations == 1 && !wake.count);
-		finish();
-	}
-	const int ret[] = {0, -EIO, -ETIMEDOUT, -ETIMEDOUT, -EBUSY};
+	const int ret[] = {0, -EIO, -ETIMEDOUT, -ETIMEDOUT, -EIO};
 	for (mode = 1; mode <= 4; mode++) {
 		setup();
-		assert(owner_run(&owner, &pmic, true) == ret[mode]);
-		assert(starts == 1 && stops == (mode == 1 || mode == 4) && !calibrations);
-		assert(!owner.fault.queued && !owner.timeout.work.queued && !wake.count);
+		assert(owner_run(&owner, &pmic) == ret[mode]);
+		assert(starts == (mode != 4) && stops == (mode == 1) && calibrations == 1);
+		assert(!owner.fault.queued && !wake.count);
 		finish();
 	}
 	mode = 0;
-	for (int i = 0; i < 32; i++) {
-		pthread_t a, b;
+	for (int i=0; i<32; i++) {
+		pthread_t a,b;
 		setup();
-		assert(!owner_run(&owner, &pmic, true));
-		assert(owner_prepare(&dev.dev) == -EBUSY && owner.timeout.work.queued);
+		assert(!owner_run(&owner, &pmic));
+		assert(!wake.count && owner.active && starts == 1 && calibrations == 1);
+		assert(!owner_suspend(&dev.dev) && suspended);
+		assert(!owner_resume(&dev.dev) && !suspended);
 		owner_fault(&owner, -EPIPE);
-		owner_fault(&owner, -EBUSY);
+		owner_fault(&owner, -EIO);
 		assert(owner.error == -EPIPE && owner.fault.queued == 1);
-		assert(!pthread_create(&a, NULL, timeout_work, &owner.timeout.work));
+		assert(!pthread_create(&a, NULL, sleep_work, &dev.dev));
 		assert(!pthread_create(&b, NULL, fault_work, &owner.fault));
 		assert(!pthread_join(a, NULL) && !pthread_join(b, NULL));
-		assert(!owner.awake && !owner.active && !wake.count && stops == 1);
+		assert(!owner.active && !wake.count && stops == 1);
 		finish();
 	}
-	puts("Meter conflicts, rollback, calibration-only, 120s timeout, resume guard and 32 concurrent fault/stop cases passed");
+	puts("Automatic calibration gate, meter, no held wake source, 32 PM/fault races passed");
 }

@@ -10,7 +10,7 @@ struct device;
 /* The owner must pin the PMIC, own this unit's ULPOSC2, provide
  * non-sleeping notification callbacks, and stop before releasing the device.
  * Never stop synchronously from a callback. Queue the fault for teardown.
- * This is a bounded cold-boot test. No warm restart or runtime DVFS.
+ * The auto owner starts after calibration. No warm restart or runtime DVFS.
  */
 struct j10_scp_client {
 	struct device *pmic;
@@ -34,5 +34,6 @@ struct j10_scp_client {
 int j10_scp_core_calibrate(struct platform_device *pdev, const struct j10_scp_client *client,
 			   u8 trims[3]);
 int j10_scp_core_start(struct platform_device *pdev, const struct j10_scp_client *client);
+int j10_scp_core_sleep(struct platform_device *pdev, bool suspend);
 void j10_scp_core_stop(struct platform_device *pdev);
 #endif

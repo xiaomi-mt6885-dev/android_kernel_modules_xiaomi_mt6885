@@ -122,7 +122,7 @@ require(not subprocess.check_output(["modinfo", "-F", "alias", owner_ko], text=T
 require(read("/gpufreq", "compatible", "s") == "mediatek,gpufreq", "wrong GPU probe owner")
 owner = (build / "j10-scp-owner.c").read_text()
 owner = (owner[owner.index("struct j10_owner {"):owner.index("static void drop_ref(")] +
-         owner[owner.index("static int owner_prepare("):owner.index("static const struct dev_pm_ops")])
+         owner[owner.index("static int owner_sleep("):owner.index("static const struct dev_pm_ops")])
 ownertest = (src / "owner-host.c.in").read_text().replace("@OWNER@", owner)
 hf = (build / "hf_manager.c").read_text()
 mem = (build / "j10-scp-memory.c").read_text()

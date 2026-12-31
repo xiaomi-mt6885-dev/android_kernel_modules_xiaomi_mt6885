@@ -8,5 +8,6 @@
  * The bridge owns the push and chre callbacks. Queue stop on fault.
  */
 int j10_nanohub_start(struct platform_device *pdev, const struct j10_scp_client *owner);
+int j10_nanohub_sleep(struct platform_device *pdev, bool suspend);
 void j10_nanohub_stop(struct platform_device *pdev);
 #endif

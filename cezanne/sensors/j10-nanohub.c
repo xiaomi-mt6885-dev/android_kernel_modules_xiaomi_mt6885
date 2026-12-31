@@ -74,6 +74,7 @@ struct j10_reply {
 };
 
 static DEFINE_MUTEX(nano_lock);
+static DEFINE_MUTEX(io_lock);
 static DEFINE_SPINLOCK(rx_lock);
 static struct {
 	struct platform_device *pdev;
@@ -89,7 +90,7 @@ static struct {
 	struct j10_filter clock;
 	struct j10_reply reply;
 	struct completion received;
-	atomic_t error;
+	atomic_t error, paused;
 	u32 seq;
 	bool waiting, published;
 } nano;
@@ -255,7 +256,7 @@ static int receive_reply(u32 seq, bool first)
 }
 
 /* hf_manager holds manager_lock throughout control operations. */
-static int send_cmd(int type, u8 op, const struct j10_channel *cfg, const s32 *data, u8 words)
+static int write_cmd(int type, u8 op, const struct j10_channel *cfg, const s32 *data, u8 words)
 {
 	u8 frame[10 + sizeof(struct ConfigCmd) + sizeof_field(struct hf_manager_cmd, data) + 4] = {};
 	struct ConfigCmd *cmd = (void *)(frame + 10);
@@ -300,6 +301,17 @@ static int send_cmd(int type, u8 op, const struct j10_channel *cfg, const s32 *d
 		pr_err("j10-scp: CHRE tx seq=%u type=%d op=%u rc=%d\n", seq, type, op, ret);
 		fail(NULL, ret);
 	}
+	return ret;
+}
+
+/* Hold the PM gate over the whole exchange including CHREX tokens. */
+static int send_cmd(int type, u8 op, const struct j10_channel *cfg, const s32 *data, u8 words)
+{
+	int ret;
+
+	mutex_lock(&io_lock);
+	ret = atomic_read(&nano.paused) ? -EAGAIN : write_cmd(type, op, cfg, data, words);
+	mutex_unlock(&io_lock);
 	return ret;
 }
 
@@ -391,13 +403,17 @@ static int configure(struct hf_device *hf, int type, s32 *data)
 static int rawdata(struct hf_device *hf, int type, int on)
 {
 	union SCP_SENSOR_HUB_DATA req = {};
+	int ret;
 
 	if (!present(type))
 		return -ENODEV;
 	req.req.sensorType = type - ID_OFFSET;
 	req.req.action = SENSOR_HUB_RAW_DATA;
 	req.req.data[0] = !!on;
-	return sensor_request(&req);
+	mutex_lock(&io_lock);
+	ret = atomic_read(&nano.paused) ? -EAGAIN : sensor_request(&req);
+	mutex_unlock(&io_lock);
+	return ret;
 }
 
 /* Measure AP time and CNTVCT as a pair. The remote sample includes its
@@ -426,12 +442,12 @@ static void resync(struct work_struct *work)
 {
 	int ret;
 
-	if (atomic_read(&nano.error))
+	if (atomic_read(&nano.error) || atomic_read(&nano.paused))
 		return;
 	ret = sync_clock();
 	if (ret)
 		fail(NULL, ret);
-	else if (!atomic_read(&nano.error))
+	else if (!atomic_read(&nano.error) && !atomic_read(&nano.paused))
 		schedule_delayed_work(&nano.sync, msecs_to_jiffies(10000));
 }
 
@@ -545,7 +561,7 @@ static int deliver(const struct data_unit_t *src)
 {
 	struct hf_manager *manager = nano.hf.manager;
 	struct hf_manager_event event;
-	int ret;
+	int ret, full_waits = 0;
 
 	ret = decode(src, &event, nano.clock.offset);
 	if (ret)
@@ -555,8 +571,12 @@ static int deliver(const struct data_unit_t *src)
 		if (ret)
 			return ret;
 		ret = manager->report(manager, &event);
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN) {
+			/* A frozen full reader cannot make progress during suspend. */
+			if (atomic_read(&nano.paused) && ++full_waits == 16)
+				return -ENOBUFS;
 			usleep_range(2000, 4000);
+		}
 	} while (ret == -EAGAIN);
 	if (!ret && event.action == DATA_ACTION)
 		nano.sensor[event.sensor_type].last_ns = event.timestamp;
@@ -592,7 +612,8 @@ static void pump(struct work_struct *work)
 
 	for (;;) {
 		spin_lock_irqsave(&rx_lock, flags);
-		if (atomic_read(&nano.error) || nano.tail == nano.head || !nano.published) {
+		if (atomic_read(&nano.error) || atomic_read(&nano.paused) ||
+		    nano.tail == nano.head || !nano.published) {
 			spin_unlock_irqrestore(&rx_lock, flags);
 			return;
 		}
@@ -624,11 +645,60 @@ static void push(void *priv, u32 wp, u64 timestamp, u64 counter)
 	slot->hub_ns = timestamp;
 	slot->counter = counter;
 	clock_pair(&slot->ap_ns, &slot->ap_counter);
-	if (nano.published)
+	if (nano.published && !atomic_read(&nano.paused))
 		schedule_work(&nano.work);
 out:
 	spin_unlock_irqrestore(&rx_lock, flags);
 }
+
+/* Preserve pending FIFO notifications across suspend. The first sample
+ * after resume must establish a fresh AP to SCP timestamp offset.
+ */
+int j10_nanohub_sleep(struct platform_device *pdev, bool suspend)
+{
+	unsigned long flags;
+	int ret;
+
+	mutex_lock(&nano_lock);
+	if (!pdev || nano.pdev != pdev || !nano.published) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = atomic_read(&nano.error);
+	if (ret || suspend == !!atomic_read(&nano.paused))
+		goto out;
+	mutex_lock(&io_lock);
+	if (suspend) {
+		atomic_set(&nano.paused, 1);
+		cancel_delayed_work_sync(&nano.sync);
+		cancel_work_sync(&nano.work);
+		ret = atomic_read(&nano.error);
+		if (!ret)
+			ret = j10_scp_core_sleep(pdev, true);
+	} else {
+		ret = j10_scp_core_sleep(pdev, false);
+		if (!ret) {
+			memset(&nano.clock, 0, sizeof(nano.clock));
+			ret = sync_clock();
+		}
+		if (ret)
+			fail(NULL, ret);
+	}
+	if (suspend == !!ret && !atomic_read(&nano.error)) {
+		/* Resume succeeded or suspend was rejected before losing power. */
+		spin_lock_irqsave(&rx_lock, flags);
+		atomic_set(&nano.paused, 0);
+		if (nano.tail != nano.head)
+			schedule_work(&nano.work);
+		schedule_delayed_work(&nano.sync, msecs_to_jiffies(10000));
+		spin_unlock_irqrestore(&rx_lock, flags);
+	}
+	mutex_unlock(&io_lock);
+out:
+	mutex_unlock(&nano_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(j10_nanohub_sleep);
 
 static void shutdown(void)
 {

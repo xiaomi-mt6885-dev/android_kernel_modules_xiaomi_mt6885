@@ -160,6 +160,17 @@ int j10_scp_core_start(struct platform_device *p, const struct j10_scp_client *c
 	booted = 1;
 	return 0;
 }
+static int pm_state, pm_error;
+int j10_scp_core_sleep(struct platform_device *p, bool suspend)
+{
+	assert(p == &dev && booted && registered && !nano.sync.work.pending);
+	assert(nano.paused && !nano.work.pending);
+	if (pm_error)
+		return pm_error;
+	assert(pm_state != suspend);
+	pm_state = suspend;
+	return 0;
+}
 void j10_scp_core_stop(struct platform_device *p)
 {
 	assert(p == &dev && booted && !registered);
@@ -400,6 +411,30 @@ int main(void)
 	verify_filter();
 	verify_stream();
 	verify_controls();
+	init();
+	assert(j10_nanohub_sleep(&dev,true) == -ENODEV);
+	assert(!j10_nanohub_start(&dev,&owner));
+	pm_error = -EBUSY;
+	assert(j10_nanohub_sleep(&dev,true) == -EBUSY && !nano.paused && nano.sync.work.pending);
+	pm_error = 0;
+	for (int n=0;n<16;n++) {
+		unsigned int prior = syncs;
+		assert(!j10_nanohub_sleep(&dev,true) && !j10_nanohub_sleep(&dev,true));
+		assert(!nano.work.pending && !nano.sync.work.pending && nano.paused && pm_state);
+		assert(nano.hf.enable(&nano.hf,1,1) == -EAGAIN && !requests);
+		assert(nano.hf.rawdata(&nano.hf,4,1) == -EAGAIN && !requests);
+		client.push(NULL,0,13000000000ULL,ticks);
+		assert(!nano.work.pending && nano.head == nano.tail + 1);
+		assert(!j10_nanohub_sleep(&dev,false) && !j10_nanohub_sleep(&dev,false));
+		assert(!pm_state && !nano.paused && syncs == prior + 1 && nano.sync.work.pending);
+		run(&nano.work);
+		assert(nano.head == nano.tail && !faults);
+	}
+	assert(!j10_nanohub_sleep(&dev,true));
+	mode = SYNC_ERR;
+	assert(j10_nanohub_sleep(&dev,false) == -EPIPE && faults == 1 && !nano.sync.work.pending);
+	j10_nanohub_stop(&dev);
+	puts("Nanohub control freeze, pending FIFO, timestamp resync, suspend rollback and resume fault passed");
 	for (int i= DIRECT; i <= BAD_LEN; i++) {
 		init();
 		assert(!j10_nanohub_start(&dev,&owner));

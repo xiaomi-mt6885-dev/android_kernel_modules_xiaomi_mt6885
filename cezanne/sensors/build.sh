@@ -47,7 +47,7 @@ for mod in hf_manager j10-scp-memory j10-scp-hub j10-scp-core j10-nanohub j10-sc
         [ -n "$symbols" ] || continue
         modprobe --dump-modversions "$ko" | awk '
           FILENAME==ARGV[1] {crc[$2]=$1; next}
-          FILENAME==ARGV[2] && $2 ~ /^(scp_get_reserve_mem_(phys|virt|size)|j10_scp_hub_(start|stop|configure|irq|read)|j10_scp_core_(start|stop|calibrate)|j10_nanohub_(start|stop)|j10_scp_chre_(write|consumed)|mtk_nanohub_ipi_sync|hf_manager_(create|destroy)|hf_device_(register|unregister))$/ {
+          FILENAME==ARGV[2] && $2 ~ /^(scp_get_reserve_mem_(phys|virt|size)|j10_scp_hub_(start|stop|configure|irq|read|drain)|j10_scp_core_(start|stop|calibrate|sleep)|j10_nanohub_(start|stop|sleep)|j10_scp_chre_(write|consumed)|mtk_nanohub_ipi_sync|hf_manager_(create|destroy)|hf_device_(register|unregister))$/ {
               if ($2 in crc) {print "GKI export collision", $2; failed=1}
               crc[$2]=$1; next
           }

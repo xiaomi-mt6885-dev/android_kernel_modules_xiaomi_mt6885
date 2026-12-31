@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Explicit post-boot J10 SCP calibration and bounded sensor session. */
+/* Automatic probe after loading the J10 board module set. */
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
@@ -22,22 +22,15 @@
 #include "j10-scp-share.h"
 #include "j10-scp-inspect.h"
 
-#define J10_SESSION_MS 120000
-
-static bool start;
-module_param(start, bool, 0400);
-MODULE_PARM_DESC(start, "Start one bounded session after a successful calibration-only probe");
-
 struct j10_owner {
 	struct platform_device *pdev;
 	struct device *gpu;
 	struct wakeup_source *wake;
 	struct mutex lock;
 	struct work_struct fault;
-	struct delayed_work timeout;
 	atomic_t error;
 	unsigned int held;
-	bool active, awake;
+	bool active;
 };
 
 /* The earlier boot-only cez-mfg probe directly maps TOP. Its device lock
@@ -95,16 +88,7 @@ static void owner_stop(struct j10_owner *o)
 		dev_info(&o->pdev->dev, "SCP session stopped, fault=%d\n",
 			 atomic_read(&o->error));
 	}
-	if (o->awake) {
-		__pm_relax(o->wake);
-		o->awake = false;
-	}
 	mutex_unlock(&o->lock);
-}
-
-static void owner_timeout(struct work_struct *work)
-{
-	owner_stop(container_of(to_delayed_work(work), struct j10_owner, timeout));
 }
 
 static void owner_fault_work(struct work_struct *work)
@@ -117,7 +101,7 @@ static void owner_fault(void *priv, int error)
 	struct j10_owner *o = priv;
 
 	if (!atomic_cmpxchg(&o->error, 0, error))
-		schedule_work(&o->fault);
+		queue_work(system_freezable_wq, &o->fault);
 }
 
 static void owner_remove(struct platform_device *pdev)
@@ -128,11 +112,10 @@ static void owner_remove(struct platform_device *pdev)
 	 * Never wait for a queued worker while holding its lock.
 	 */
 	owner_stop(o);
-	cancel_delayed_work_sync(&o->timeout);
 	cancel_work_sync(&o->fault);
 }
 
-static int owner_run(struct j10_owner *o, struct device *pmic, bool active)
+static int owner_run(struct j10_owner *o, struct device *pmic)
 {
 	const struct j10_scp_client client = {
 		.pmic = pmic,
@@ -148,25 +131,19 @@ static int owner_run(struct j10_owner *o, struct device *pmic, bool active)
 
 	mutex_lock(&o->lock);
 	__pm_stay_awake(o->wake);
-	o->awake = true;
-	if (active) {
+	ret = j10_scp_core_calibrate(o->pdev, &client, trims);
+	dev_info(dev, "SCP calibration=%d trims=%u/%u/%u\n", ret, trims[0], trims[1], trims[2]);
+	if (!ret)
 		ret = j10_nanohub_start(o->pdev, &client);
-		if (!ret) {
-			o->active = true;
-			ret = atomic_read(&o->error);
-			if (!ret && !schedule_delayed_work(&o->timeout,
-							    msecs_to_jiffies(J10_SESSION_MS)))
-				ret = -EBUSY;
-			if (!ret)
-				dev_info(dev, "SCP session started, limit=%u ms\n", J10_SESSION_MS);
-		}
-	} else {
-		ret = j10_scp_core_calibrate(o->pdev, &client, trims);
-		dev_info(dev, "SCP calibration=%d trims=%u/%u/%u started=0\n",
-			 ret, trims[0], trims[1], trims[2]);
+	if (!ret) {
+		o->active = true;
+		ret = atomic_read(&o->error);
 	}
+	if (!ret)
+		dev_info(dev, "SCP auto ready\n");
+	__pm_relax(o->wake);
 	mutex_unlock(&o->lock);
-	if (ret || !active)
+	if (ret)
 		owner_remove(o->pdev);
 	return ret;
 }
@@ -198,8 +175,12 @@ static int pin_pmic(struct device *dev, struct device *pmic)
 	int ret = -ENODEV;
 
 	if (!device_trylock(pmic))
-		return -EBUSY;
-	if (!device_is_bound(pmic) || !pmic->parent ||
+		return -EPROBE_DEFER;
+	if (!device_is_bound(pmic)) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	if (!pmic->parent ||
 	    !of_device_is_compatible(pmic->parent->of_node, "mediatek,mt6885-pwrap"))
 		goto out;
 	map = dev_get_regmap(pmic->parent, NULL);
@@ -226,7 +207,7 @@ static void drop_wake(void *data)
 	wakeup_source_unregister(data);
 }
 
-static int __init owner_probe(struct platform_device *pdev)
+static int owner_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct j10_snapshot s = {};
@@ -248,6 +229,12 @@ static int __init owner_probe(struct platform_device *pdev)
 	o->gpu = find_device(dev, "/gpufreq", "mediatek,gpufreq");
 	if (IS_ERR(o->gpu))
 		return PTR_ERR(o->gpu);
+	if (!device_trylock(o->gpu))
+		return -EPROBE_DEFER;
+	ret = device_is_bound(o->gpu) ? 0 : -EPROBE_DEFER;
+	device_unlock(o->gpu);
+	if (ret)
+		return ret;
 	if (!devm_request_mem_region(dev, 0x1000c2c0, 12, "j10-scp-ulposc2"))
 		return dev_err_probe(dev, -EBUSY, "ULPOSC2 in use\n");
 	pmic = find_device(dev, J10_SCP_PMIC, "mediatek,mt6359-pmic");
@@ -264,27 +251,40 @@ static int __init owner_probe(struct platform_device *pdev)
 		return ret;
 	mutex_init(&o->lock);
 	INIT_WORK(&o->fault, owner_fault_work);
-	INIT_DELAYED_WORK(&o->timeout, owner_timeout);
 	platform_set_drvdata(pdev, o);
-	ret = owner_run(o, pmic, start);
+	ret = owner_run(o, pmic);
 	if (ret)
-		return dev_err_probe(dev, ret, "SCP probe failed, start=%d\n", start);
+		return dev_err_probe(dev, ret, "SCP automatic startup failed\n");
 	return 0;
 }
 
-static int owner_prepare(struct device *dev)
+static int owner_sleep(struct device *dev, bool suspend)
 {
 	struct j10_owner *o = dev_get_drvdata(dev);
-	int ret;
+	int ret = 0;
 
 	mutex_lock(&o->lock);
-	ret = o->awake ? -EBUSY : 0;
+	if (o->active) {
+		ret = j10_nanohub_sleep(o->pdev, suspend);
+		dev_info(dev, "SCP suspend=%d rc=%d\n", suspend, ret);
+	}
 	mutex_unlock(&o->lock);
 	return ret;
 }
 
+static int owner_suspend(struct device *dev)
+{
+	return owner_sleep(dev, true);
+}
+
+static int owner_resume(struct device *dev)
+{
+	return owner_sleep(dev, false);
+}
+
 static const struct dev_pm_ops owner_pm = {
-	.prepare = owner_prepare,
+	.suspend = owner_suspend,
+	.resume = owner_resume,
 };
 
 static const struct of_device_id owner_match[] = {
@@ -293,6 +293,7 @@ static const struct of_device_id owner_match[] = {
 };
 
 static struct platform_driver owner_driver = {
+	.probe = owner_probe,
 	.remove = owner_remove,
 	.shutdown = owner_remove,
 	.driver = {
@@ -302,7 +303,7 @@ static struct platform_driver owner_driver = {
 		.pm = &owner_pm,
 	},
 };
-module_platform_driver_probe(owner_driver, owner_probe);
+module_platform_driver(owner_driver);
 
-MODULE_DESCRIPTION("Cezanne explicit SCP calibration and limited Nanohub session");
+MODULE_DESCRIPTION("Cezanne cold SCP calibration, Nanohub and system sleep");
 MODULE_LICENSE("GPL");

@@ -52,7 +52,7 @@ static struct {
 	int irq[5];
 	struct completion system, both, sleep;
 	atomic_t sleeping, fault, calibrated;
-	bool ref_on, owned_gate, requested, attached, released;
+	bool ref_on, owned_gate, requested, attached, released, suspended;
 } scp;
 
 static bool valid_trims(const u8 *trims)
@@ -442,12 +442,83 @@ static int boot(void)
 	return ret ?: atomic_read(&scp.fault);
 }
 
+/* CCF and SSHUB remain owned for the lifetime of the firmware. Only
+ * drop the boot resource request after traffic and IRQs are quiescent.
+ * Leave both cores running on their calibrated oscillators.
+ */
+static int set_sleep(bool suspend)
+{
+	int i, ret;
+
+	if (scp.suspended == suspend)
+		return 0;
+	if (suspend) {
+		atomic_set(&scp.calibrated, 0);
+		j10_scp_hub_drain();
+		for (i = 1; i <= 4; i++)
+			disable_irq(scp.irq[i]);
+		ret = atomic_read(&scp.fault);
+		if (!ret && !(readl(CLK_SW_SEL) & (CLK_SW_SEL_O_ULPOSC_CORE <<
+						    CLK_SW_SEL_O_BIT)))
+			ret = -EBUSY;
+		if (!ret)
+			ret = request_ref(false);
+		if (!ret) {
+			scp.requested = false;
+			scp.suspended = true;
+			return 0;
+		}
+	} else {
+		ret = request_ref(true);
+		if (ret)
+			ret = request_ref(true);
+		if (ret)
+			return ret;
+		scp.requested = true;
+		scp.suspended = false;
+		if (readl(R_CORE0_SW_RSTN_SET) != 0xff01 ||
+		    readl(R_CORE1_SW_RSTN_SET) != 0xff01 ||
+		    readl(DRAM_RESV_ADDR_REG) != scp.share_base ||
+		    readl(DRAM_RESV_SIZE_REG) != 3 * SZ_1M)
+			ret = -EHOSTDOWN;
+	}
+	/* Also restore traffic if suspend was rejected. */
+	if (suspend || !ret)
+		atomic_set(&scp.calibrated, 1);
+	for (i = 1; i <= 4; i++)
+		enable_irq(scp.irq[i]);
+	return ret;
+}
+
+int j10_scp_core_sleep(struct platform_device *pdev, bool suspend)
+{
+	int ret;
+
+	mutex_lock(&core_lock);
+	if (!pdev || scp.pdev != pdev || !scp.released || !scp.attached)
+		ret = -ENODEV;
+	else
+		ret = set_sleep(suspend);
+	mutex_unlock(&core_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(j10_scp_core_sleep);
+
 static int shutdown_hw(void)
 {
 	int i;
 
 	atomic_set(&scp.calibrated, 0);
-	if (scp.released)
+	if (scp.suspended) {
+		/* An unsuccessful resume leaves the IRQs masked. The prepared
+		 * 26 MHz parent and SSHUB still belong to us throughout stop.
+		 */
+		if (!request_ref(true))
+			scp.requested = true;
+		else
+			pr_err("j10-scp: stop with CCF parent only, 26 MHz vote failed\n");
+	}
+	if (scp.released && !scp.suspended)
 		for (i = 1; i <= 4; i++)
 			disable_irq(scp.irq[i]);
 	if (scp.attached)
