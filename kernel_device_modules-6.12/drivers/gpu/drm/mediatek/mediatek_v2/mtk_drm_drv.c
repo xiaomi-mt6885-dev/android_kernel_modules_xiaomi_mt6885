@@ -11678,12 +11678,53 @@ EXPORT_SYMBOL(mtk_drm_compat_ioctl);
 #endif
 
 #if IS_ENABLED(CONFIG_CANNON_BRINGUP)
+/*
+ * J10's 4.14 composer waits directly on the primary CRTC. It does not
+ * implement MTK_HWVSYNC_ON or MTK_KICK_IDLE. Once command-mode idle has
+ * called drm_crtc_vblank_off(), DRM holds a reference with IRQs disabled
+ * and a wait fails before our enable_vblank callback can run.
+ *
+ * Restore the active idle path before the master's next-vblank wait.
+ * Leave modesets, actual panel suspend and all wait semantics to DRM.
+ */
+static void j10_prepare_vblank(struct file *file, void __user *argp)
+{
+	struct drm_file *f = file->private_data;
+	struct drm_device *dev = f->minor->dev;
+	struct mtk_drm_private *priv;
+	struct mtk_drm_crtc *mtk;
+	struct drm_crtc *crtc;
+	struct drm_wait_vblank_request req;
+	int idx;
+
+	if (!of_machine_is_compatible("xiaomi,cezanne") ||
+	    !drm_is_current_master(f) ||
+	    copy_from_user(&req, argp, sizeof(req)) ||
+	    req.type != _DRM_VBLANK_RELATIVE || req.sequence != 1 ||
+	    !drm_dev_enter(dev, &idx))
+		return;
+
+	priv = dev->dev_private;
+	crtc = priv ? priv->crtc[0] : NULL;
+	if (crtc) {
+		mtk = to_mtk_crtc(crtc);
+		mutex_lock(&mtk->lock);
+		if (mtk->enabled && !mtk_crtc_waiting_for_boot_plane(crtc))
+			mtk_drm_idlemgr_kick(__func__, crtc, false);
+		mutex_unlock(&mtk->lock);
+	}
+	drm_dev_exit(idx);
+}
+
 static long cannon_drm_ioctl(struct file *file, unsigned int cmd,
 			     unsigned long arg)
 {
 	struct cannon_hwc_layering data;
 	void __user *argp = (void __user *)arg;
 	long ret;
+
+	if (cmd == DRM_IOCTL_WAIT_VBLANK)
+		j10_prepare_vblank(file, argp);
 
 	if (cmd != DRM_IOWR(DRM_COMMAND_BASE + DRM_MTK_LAYERING_RULE,
 			    struct cannon_hwc_layering))
