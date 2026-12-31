@@ -1,4 +1,4 @@
-# Cezanne J10 v4 build (test071)
+# Cezanne J10 v4 build
 
 From the modules checkout, run the following on a Linux filesystem.
 
@@ -11,8 +11,8 @@ Use a fresh OUT path without spaces. The script rejects an existing directory.
 Omit OUT to create a unique directory under ../out. Relative paths resolve
 from the modules checkout. The final pair is in OUT/v4-current. OUT/v4-base
 is an intermediate build. The script builds the vendor drivers and early
-init, then adds SPI1, the matching Goodix and ISEE drivers, AKM09970, the FAN53870 camera supplies and the
-modules in modem.load. It leaves personal KernelSU files untouched and
+init, then adds SPI1, the matching Goodix and ISEE drivers, AKM09970, the
+FAN53870 camera supplies, the SCPSYS CONN clock and the modules in modem.load. It leaves personal KernelSU files untouched and
 excludes them from the build. It does not flash or test the phone.
 
 ## Local inputs
@@ -29,3 +29,11 @@ excludes them from the build. It does not flash or test the phone.
   GT9896 firmware files listed in build-v4.sh.
 - Install Bash, GNU make and coreutils, Python 3, rsync, patch, kmod,
   device-tree-compiler and aarch64-linux-gnu-gcc with static libc.
+
+## Wireless clock
+
+The J10 v4 build registers clock 1 at /scpsys@10001000 after the PMIC
+regulators. Only a CONSYS consumer requests a power transition. On test079
+the consumer lookup succeeded, the clock had zero enable and prepare counts,
+and the domain remained off (CON=0x12). This test covers registration only.
+The EMI MPU provider, radio firmware and vendor services are separate.
