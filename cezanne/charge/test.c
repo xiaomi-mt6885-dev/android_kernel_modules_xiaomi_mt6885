@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Host-side fault injection for the MT6360 policy. No device interaction. */
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef unsigned char u8;
+typedef unsigned int u32;
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) ((BIT((h) + 1) - 1) & ~(BIT(l) - 1))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof(*(x)))
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define rounddown(a, b) ((a) / (b) * (b))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define fallthrough __attribute__((fallthrough))
+#define HZ 1000
+#define msecs_to_jiffies(x) (x)
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define usleep_range(a, b) ((void)0)
+#define dev_warn_ratelimited(...) ((void)0)
+#define dev_err_probe(d, r, ...) (r)
+#define POWER_SUPPLY_HEALTH_GOOD 1
+#define PHY_MODE_USB_DEVICE 1
+#define phy_set_mode_ext(p, m, v) 0
+#define cancel_delayed_work(w) ((void)0)
+#define cancel_delayed_work_sync(w) (delay_ms = -1)
+#define mod_delayed_work(q, w, d) (delay_ms = (d))
+#define power_supply_get_drvdata(p) ((p)->mci)
+#define power_supply_changed(p) (++events)
+#define power_supply_get_by_name(n) (battery ? &psy : NULL)
+#define power_supply_put(p) ((void)0)
+#define dev_get_drvdata(d) ((d)->mci)
+#define of_find_node_by_path(n) (!strcmp((n), "/i2c9@11CB1000/xmusb350-charger@35") ? &node : NULL)
+#define of_device_is_available(n) true
+#define of_device_is_compatible(n, c) (!strcmp(c, "xm,xmusb350-charger"))
+#define of_find_i2c_device_by_node(n) (&client_fake)
+#define of_node_put(n) ((void)0)
+#define device_trylock(d) true
+#define device_unlock(d) ((void)0)
+#define device_is_registered(d) true
+#define put_device(d) ((void)0)
+#define i2c_check_functionality(a, f) true
+
+enum power_supply_property {
+	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_HEALTH, POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_STATUS, POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
+	POWER_SUPPLY_PROP_PRECHARGE_CURRENT, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+	POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_CURRENT_MAX,
+};
+enum {
+	POWER_SUPPLY_USB_TYPE_UNKNOWN, POWER_SUPPLY_USB_TYPE_SDP,
+	POWER_SUPPLY_USB_TYPE_DCP, POWER_SUPPLY_USB_TYPE_CDP,
+	POWER_SUPPLY_STATUS_DISCHARGING, POWER_SUPPLY_STATUS_NOT_CHARGING,
+	POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL, POWER_SUPPLY_CHARGE_TYPE_FAST,
+	POWER_SUPPLY_CHARGE_TYPE_TRICKLE, POWER_SUPPLY_CHARGE_TYPE_NONE,
+};
+
+struct mutex { bool locked; };
+struct delayed_work {};
+struct power_supply_desc {};
+struct device_node {};
+struct iio_channel {};
+struct regmap {};
+struct power_supply { struct mt6360_chg_info *mci; };
+struct device { void *driver; struct device_node *of_node; struct mt6360_chg_info *mci; };
+struct i2c_adapter { int nr; };
+struct i2c_client { struct device dev; struct i2c_adapter *adapter; int addr; };
+union power_supply_propval { int intval; };
+struct linear_range { unsigned int lo, hi, step; };
+#define REGULATOR_LINEAR_RANGE(v, n, m, step) {v, m, step}
+
+static struct device_node node;
+static struct i2c_adapter adapter = {9};
+static struct i2c_client client_fake = { { NULL, &node }, &adapter, 0x35 };
+static struct power_supply psy;
+static struct device dev;
+static struct iio_channel adc;
+static unsigned long jiffies;
+static int delay_ms, events, xm_status, temp, present, health, uv, supply_err, adc_err;
+static int read_err, write_err, writes, xm_reads;
+static bool battery, unplug_adc;
+static unsigned int regs[1024];
+
+static void mutex_lock(struct mutex *lock)
+{
+	assert(!lock->locked);
+	lock->locked = true;
+}
+static void mutex_unlock(struct mutex *lock)
+{
+	assert(lock->locked);
+	lock->locked = false;
+}
+static int linear_range_get_value(const struct linear_range *r, u32 sel, u32 *v)
+{
+	if (sel > r->hi)
+		return -EINVAL;
+	*v = r->lo + sel * r->step;
+	return 0;
+}
+static void linear_range_get_selector_within(const struct linear_range *r, u32 x, u32 *sel)
+{
+	*sel = x < r->lo ? 0 : min(r->hi, (x - r->lo) / r->step);
+}
+static int regmap_read(struct regmap *map, int reg, unsigned int *v)
+{
+	assert(reg > 0 && reg < ARRAY_SIZE(regs));
+	if (read_err == reg)
+		return -EIO;
+	*v = regs[reg];
+	return 0;
+}
+static int regmap_update_bits(struct regmap *map, int reg, u32 mask, u32 val)
+{
+	assert(reg > 0 && reg < ARRAY_SIZE(regs));
+	if (write_err == reg)
+		return -EIO;
+	writes++;
+	regs[reg] = (regs[reg] & ~mask) | (val & mask);
+	return 0;
+}
+static int i2c_smbus_read_word_data(struct i2c_client *c, int reg)
+{
+	assert(c == &client_fake && reg == 0x11 && !c->dev.driver);
+	xm_reads++;
+	return xm_status;
+}
+static int power_supply_get_property(struct power_supply *bat, int prop,
+				     union power_supply_propval *v)
+{
+	if (prop == supply_err)
+		return -EIO;
+	switch (prop) {
+	case POWER_SUPPLY_PROP_TEMP: v->intval = temp; break;
+	case POWER_SUPPLY_PROP_PRESENT: v->intval = present; break;
+	case POWER_SUPPLY_PROP_HEALTH: v->intval = health; break;
+	default: assert(0);
+	}
+	return 0;
+}
+static int iio_read_channel_processed(struct iio_channel *ch, int *v)
+{
+	assert(ch == &adc);
+	*v = uv;
+	if (unplug_adc)
+		regs[0x3e7] = 0;
+	return adc_err;
+}
+
+#include "driver.inc"
+
+static struct mt6360_chg_info state;
+
+static int get(enum power_supply_property prop)
+{
+	union power_supply_propval v;
+	assert(!mt6360_charger_get_property(&psy, prop, &v));
+	return v.intval;
+}
+
+static int set(enum power_supply_property prop, int value)
+{
+	union power_supply_propval v = { value };
+	return mt6360_charger_set_property(&psy, prop, &v);
+}
+
+static void setup(int start, bool j10)
+{
+	state = (struct mt6360_chg_info){ .j10 = j10, .vbus = &adc, .psy = &psy,
+					  .dev = &dev, .vinovp = 6500000 };
+	psy.mci = dev.mci = &state;
+	memset(regs, 0, sizeof(regs));
+	regs[0x313] = ((start - 100000) / 50000) << 2;
+	regs[0x314] = 55 << 1; /* 4.45 V */
+	regs[0x317] = 4 << 2; /* 500 mA */
+	regs[0x34a] = 1 << 6;
+	regs[0x327] = 4 << 4;
+	regs[0x3e7] = BIT(4);
+	jiffies = ULONG_MAX - 3400;
+	adc_err = events = read_err = write_err = writes = xm_reads = unplug_adc = 0;
+	supply_err = -1;
+	present = health = battery = 1;
+	client_fake.dev.driver = NULL;
+	xm_status = 5;
+	temp = 250;
+	uv = 5000000;
+	assert(!mt6360_chg_init_setting(&state));
+	assert((regs[0x361] & 0x60) == 0x20);
+	assert(!regs[0x322]);
+}
+
+static int tick(bool poll, int elapsed_ms)
+{
+	delay_ms = -1;
+	jiffies += elapsed_ms;
+	mt6360_detect(&state, poll);
+	assert(!state.chgdet_lock.locked);
+	return get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT);
+}
+
+static void to_ac(void)
+{
+	setup(1500000, true);
+	assert(tick(false, 0) == 500000 && events == 1 && delay_ms == 350);
+	assert(tick(true, 350) == 500000);
+	assert(tick(true, 1999) == 500000);
+	assert(tick(true, 1) == 1000000);
+	assert(tick(true, 2000) == 1500000);
+	assert(get(POWER_SUPPLY_PROP_CURRENT_MAX) == 1500000);
+	assert(get(POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT) == 500000);
+	assert(get(POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE) == 4450000);
+}
+
+static void check_types(void)
+{
+	int usb, xm, i;
+	for (usb = 0; usb < 8; usb++) {
+		for (xm = -1; xm <= 0xffff; xm++) {
+			int ac = (usb == 4 && xm == 5) || (usb == 5 && xm == 4);
+			setup(500000, true);
+			regs[0x327] = usb << 4;
+			xm_status = xm;
+			assert(tick(false, 0) == 500000 && !xm_reads);
+			for (i = 0; i < 4; i++) {
+				int ua = tick(true, 2000);
+				assert(ua == (ac ? min(1500000, 500000 * (i + 1)) : 500000));
+			}
+			if (usb == 2 || usb == 3 || xm == 3)
+				assert(state.psy_usb_type == POWER_SUPPLY_USB_TYPE_SDP);
+		}
+	}
+	puts("PASS 8 PMU types x 65,537 XMUSB350 values, including error bytes, read failure and disagreement");
+}
+
+static void check_faults(void)
+{
+	static const int bad_reads[] = { 0x3e7, 0x327, 0x3e0, 0x311, 0x34a, 0x314, 0x317 };
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(bad_reads); ++i) {
+		to_ac();
+		read_err = bad_reads[i];
+		assert(tick(true, 2000) == 500000);
+	}
+
+#define DROP_ON(condition) do { to_ac(); condition; assert(tick(true, 2000) == 500000); } while (0)
+	DROP_ON(temp = 149);
+	DROP_ON(temp = 420);
+	DROP_ON(present = 0);
+	DROP_ON(health = 2);
+	DROP_ON(battery = false);
+	DROP_ON(supply_err = POWER_SUPPLY_PROP_TEMP);
+	DROP_ON(supply_err = POWER_SUPPLY_PROP_HEALTH);
+	DROP_ON(supply_err = POWER_SUPPLY_PROP_PRESENT);
+	DROP_ON(regs[0x311] = BIT(3));
+	DROP_ON(regs[0x311] = BIT(0));
+	DROP_ON(regs[0x3e0] = BIT(4));
+	DROP_ON(regs[0x3e0] = BIT(6));
+	DROP_ON(regs[0x34a] = 3 << 6);
+	DROP_ON(regs[0x34a] = 2 << 6);
+	DROP_ON(regs[0x317] = 20 << 2);
+	DROP_ON(regs[0x314] = 56 << 1);
+	DROP_ON(client_fake.dev.driver = &dev);
+	DROP_ON(xm_status = -EIO);
+	DROP_ON(xm_status = 0x105);
+	DROP_ON(xm_status = 3);
+	DROP_ON(state.vbus = NULL);
+	DROP_ON(adc_err = -ETIMEDOUT);
+	DROP_ON(unplug_adc = true);
+	DROP_ON(uv = 5250001);
+	DROP_ON(uv = 4749999);
+	uv = 5000000;
+	assert(tick(true, 29999) == 500000);
+	assert(tick(true, 1) == 500000);
+	assert(tick(true, 2000) == 1000000);
+	assert(tick(true, 2000) == 1500000);
+	temp = 150;
+	uv = 4750000;
+	assert(tick(true, 2000) == 1500000);
+	temp = 419;
+	uv = 5250000;
+	assert(tick(true, 2000) == 1500000);
+	regs[0x3e7] = 0;
+	assert(tick(false, 1) == 500000 && delay_ms < 0 && !regs[0x322]);
+	assert(get(POWER_SUPPLY_PROP_CURRENT_MAX) == 0);
+	assert(get(POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_UNKNOWN);
+
+	to_ac();
+	write_err = 0x313;
+	regs[0x3e7] = 0;
+	assert(tick(false, 0) == 1500000 && delay_ms == 350);
+	write_err = 0;
+	assert(tick(true, 350) == 500000 && delay_ms < 0);
+
+	setup(500000, true);
+	write_err = 0x322;
+	assert(tick(false, 0) == 500000 && state.pwr_rdy && !state.bc12_en);
+	assert(events == 1 && delay_ms == 350);
+	write_err = 0;
+	assert(tick(true, 350) == 500000 && state.bc12_en && regs[0x322]);
+	regs[0x327] = 1 << 4;
+	for (i = 0; i < 6; ++i)
+		assert(tick(true, 350) == 500000);
+	assert(delay_ms == 2000);
+	puts("PASS temperature, VBUS, MIVR/TREG, offline, suspend input, OTG, fault injection, recovery and cooldown");
+}
+
+static void check_limits(void)
+{
+	int before, prop, ua;
+	to_ac();
+	before = writes;
+	for (prop = POWER_SUPPLY_PROP_ONLINE; prop <= POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT; prop++)
+		assert(set(prop, -1) == -EINVAL);
+	assert(set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 0) == -ERANGE);
+	assert(set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 99999) == -ERANGE);
+	assert(set(POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, 4460000) == -ERANGE);
+	assert(writes == before);
+	assert(!set(POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT, 4400000));
+	assert(get(POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT) == 4400000);
+	assert(get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) == 1500000);
+	assert(!set(POWER_SUPPLY_PROP_ONLINE, 0));
+	assert(get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) == 500000);
+	assert(tick(true, 2000) == 500000);
+
+	for (ua = 100000; ua <= 1550000; ua += 12500) {
+		int cap = min(ua, 1500000) / 50000 * 50000;
+		to_ac();
+		assert(!set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, ua));
+		assert(get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) == cap);
+		assert(tick(true, 2000) == cap);
+		assert(tick(false, 0) == min(cap, 500000));
+		assert(tick(true, 2000) == min(cap, 500000));
+	}
+
+	setup(250000, true);
+	assert(tick(false, 0) == 250000);
+	for (ua = 0; ua < 4; ua++)
+		assert(tick(true, 2000) == 250000);
+
+	to_ac();
+	regs[0x313] = 4 << 2;
+	assert(tick(true, 2000) == 300000);
+	assert(tick(true, 2000) == 300000);
+
+	to_ac();
+	assert(!mt6360_charger_suspend(&dev));
+	assert(state.suspended && delay_ms < 0);
+	assert(tick(false, 1) == 500000 && delay_ms < 0);
+	assert(!mt6360_charger_resume(&dev) && !state.suspended && delay_ms == 0);
+	assert(tick(true, 1) == 500000);
+	assert(tick(true, 2000) == 1000000);
+
+	setup(800000, false);
+	assert(tick(false, 0) == 800000 && events == 1);
+	assert(tick(true, 350) == 800000 && delay_ms < 0);
+	assert(!xm_reads && get(POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_DCP);
+	puts("PASS signed writes, CV/MIVR, 117 user caps, inherited limits, PM and non-J10 control");
+}
+
+int main(void)
+{
+	check_types();
+	check_faults();
+	check_limits();
+	return 0;
+}

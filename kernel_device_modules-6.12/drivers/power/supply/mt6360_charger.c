@@ -4,6 +4,8 @@
  */
 
 #include <linux/devm-helpers.h>
+#include <linux/i2c.h>
+#include <linux/iio/consumer.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -31,6 +33,7 @@
 #define MT6360_PMU_USB_STATUS1	0x327
 #define MT6360_PMU_CHG_STAT	0x34A
 #define MT6360_PMU_CHG_CTRL19	0x361
+#define MT6360_PMU_CHG_STAT1	0x3E0
 #define MT6360_PMU_FOD_STAT	0x3E7
 
 /* MT6360_PMU_CHG_CTRL1 */
@@ -76,6 +79,9 @@
 /* MT6360_PMU_CHG_CTRL19 */
 #define MT6360_VINOVP_SHFT	(5)
 #define MT6360_VINOVP_MASK	GENMASK(6, 5)
+/* MT6360_PMU_CHG_STAT1 */
+#define MT6360_MIVR_EVT_MASK	BIT(6)
+#define MT6360_CHG_TREG_MASK	BIT(4)
 /* MT6360_PMU_FOD_STAT */
 #define MT6360_CHRDET_EXT_MASK	BIT(4)
 
@@ -103,6 +109,13 @@
 #define MT6360_IEOC_MIN		100000
 #define MT6360_IEOC_MAX		850000
 #define MT6360_IEOC_STEP	50000
+
+/* Stock J10 SwitchCharging2 uses these 5 V input ceilings. */
+#define J10_USB_UA		500000
+#define J10_AC_UA		1500000
+#define J10_CV_UV		4450000
+#define J10_XM350_STATUS	0x11
+#define J10_XM350_PATH		"/i2c9@11CB1000/xmusb350-charger@35"
 
 enum {
 	MT6360_RANGE_VMIVR,
@@ -137,7 +150,17 @@ struct mt6360_chg_info {
 	bool pwr_rdy;
 	bool bc12_en;
 	int psy_usb_type;
-	struct work_struct chrdet_work;
+	struct delayed_work chrdet_work;
+	unsigned int retries;
+	bool bc12_error;
+	bool j10;
+	bool suspended;
+	struct iio_channel *vbus;
+	int user_limit_ua;
+	int applied_ua;
+	int candidate;
+	unsigned long raise_after;
+	unsigned long cool_until;
 	struct phy *usb2;
 	struct delayed_work release_dpdm;
 	unsigned long dpdm_until;
@@ -299,7 +322,7 @@ static int mt6360_charger_get_cv(struct mt6360_chg_info *mci,
 static int mt6360_charger_get_max_cv(struct mt6360_chg_info *mci,
 				     union power_supply_propval *val)
 {
-	val->intval = MT6360_VOREG_MAX;
+	val->intval = mci->j10 ? J10_CV_UV : MT6360_VOREG_MAX;
 	return 0;
 }
 
@@ -421,7 +444,7 @@ static int mt6360_charger_set_mivr(struct mt6360_chg_info *mci,
 
 	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VMIVR], val->intval, &sel);
 	return regmap_update_bits(mci->regmap,
-				  MT6360_PMU_CHG_CTRL3,
+				  MT6360_PMU_CHG_CTRL6,
 				  MT6360_VMIVR_MASK,
 				  sel << MT6360_VMIVR_SHFT);
 }
@@ -482,6 +505,12 @@ static int mt6360_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		ret = mt6360_charger_get_max_cv(mci, val);
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		/* AICR is the programmed USB input ceiling, not battery current. */
+		ret = mt6360_charger_get_online(mci, val);
+		if (ret || !val->intval)
+			break;
+		fallthrough;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		ret = mt6360_charger_get_aicr(mci, val);
 		break;
@@ -495,11 +524,38 @@ static int mt6360_charger_get_property(struct power_supply *psy,
 		ret = mt6360_charger_get_ieoc(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		val->intval = mci->psy_usb_type;
+		val->intval = READ_ONCE(mci->psy_usb_type);
 		break;
 	default:
 		ret = -ENODATA;
 	}
+	return ret;
+}
+
+/*
+ * Called with chgdet_lock held, or before exposing the power supply. Never
+ * override a stricter limit inherited from the bootloader or another writer.
+ */
+static int mt6360_j10_apply(struct mt6360_chg_info *mci, int target)
+{
+	union power_supply_propval val;
+	int ret;
+
+	ret = mt6360_charger_get_aicr(mci, &val);
+	if (ret)
+		return ret;
+	if (val.intval < mci->applied_ua)
+		mci->user_limit_ua = min(mci->user_limit_ua, val.intval);
+	mci->applied_ua = val.intval;
+	target = min(target, mci->user_limit_ua);
+	target = rounddown(target - MT6360_AICR_MIN, MT6360_AICR_STEP) + MT6360_AICR_MIN;
+	if (target == val.intval)
+		return 0;
+
+	val.intval = target;
+	ret = mt6360_charger_set_aicr(mci, &val);
+	if (!ret)
+		mci->applied_ua = target;
 	return ret;
 }
 
@@ -510,21 +566,53 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 	struct mt6360_chg_info *mci = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!mci)
+	/* linear_range_get_selector_within() takes unsigned input. */
+	if (!mci || val->intval < 0)
 		return -EINVAL;
+
+	mutex_lock(&mci->chgdet_lock);
+	if (mci->suspended) {
+		ret = -EBUSY;
+		goto out;
+	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
+		if (mci->j10) {
+			mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			ret = mt6360_j10_apply(mci, J10_USB_UA);
+			if (ret && val->intval)
+				break;
+		}
 		ret = mt6360_charger_set_online(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		ret = mt6360_charger_set_ichg(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+		if (mci->j10 && val->intval > J10_CV_UV) {
+			ret = -ERANGE;
+			break;
+		}
 		ret = mt6360_charger_set_cv(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = mt6360_charger_set_aicr(mci, val);
+		if (!mci->j10) {
+			ret = mt6360_charger_set_aicr(mci, val);
+			break;
+		}
+		/* The hardware cannot represent a ceiling below 100 mA.
+		 * Use ONLINE=0 for force sleep.
+		 */
+		if (val->intval < MT6360_AICR_MIN) {
+			ret = -ERANGE;
+			break;
+		}
+		/* A writer may lower AICR immediately. Only a fresh, validated
+		 * sample may increase it, including after the cap is lifted.
+		 */
+		mci->user_limit_ua = min(val->intval, J10_AC_UA);
+		ret = mt6360_j10_apply(mci, mci->applied_ua);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 		ret = mt6360_charger_set_mivr(mci, val);
@@ -538,6 +626,10 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 	default:
 		ret = -EINVAL;
 	}
+	if (!ret && mci->j10 && psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+		power_supply_changed(psy);
+out:
+	mutex_unlock(&mci->chgdet_lock);
 	return ret;
 }
 
@@ -566,6 +658,7 @@ static enum power_supply_property mt6360_charger_properties[] = {
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
@@ -622,119 +715,249 @@ static void mt6360_release_dpdm(struct work_struct *work)
 	mutex_unlock(&mci->chgdet_lock);
 }
 
-static irqreturn_t mt6360_pmu_attach_i_handler(int irq, void *data)
+static int mt6360_usb_type(struct mt6360_chg_info *mci)
 {
-	struct mt6360_chg_info *mci = data;
-	int ret;
-	unsigned int usb_status;
-	int last_usb_type;
+	unsigned int status;
 
-	mutex_lock(&mci->chgdet_lock);
-	if (!mci->bc12_en) {
-		dev_warn(mci->dev, "Received attach interrupt, bc12 disabled, ignore irq\n");
-		goto out;
-	}
-	last_usb_type = mci->psy_usb_type;
-	/* Plug in */
-	ret = regmap_read(mci->regmap, MT6360_PMU_USB_STATUS1, &usb_status);
-	if (ret < 0)
-		goto out;
-	usb_status &= MT6360_USB_STATUS_MASK;
-	usb_status >>= MT6360_USB_STATUS_SHFT;
-	switch (usb_status) {
-	case MT6360_CHG_TYPE_NOVBUS:
-		dev_dbg(mci->dev, "Received attach interrupt, no vbus\n");
-		goto out;
-	case MT6360_CHG_TYPE_UNDER_GOING:
-		dev_dbg(mci->dev, "Received attach interrupt, under going...\n");
-		goto out;
+	if (regmap_read(mci->regmap, MT6360_PMU_USB_STATUS1, &status))
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+
+	switch ((status & MT6360_USB_STATUS_MASK) >> MT6360_USB_STATUS_SHFT) {
 	case MT6360_CHG_TYPE_SDP:
-		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
-		break;
 	case MT6360_CHG_TYPE_SDPNSTD:
-		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_SDP;
-		break;
+		return POWER_SUPPLY_USB_TYPE_SDP;
 	case MT6360_CHG_TYPE_CDP:
-		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_CDP;
-		break;
+		return POWER_SUPPLY_USB_TYPE_CDP;
 	case MT6360_CHG_TYPE_DCP:
-		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_DCP;
-		break;
-	case MT6360_CHG_TYPE_DISABLE_BC12:
-		dev_dbg(mci->dev, "Received attach interrupt, bc12 detect not enable\n");
-		goto out;
+		return POWER_SUPPLY_USB_TYPE_DCP;
 	default:
-		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-		dev_dbg(mci->dev, "Received attach interrupt, reserved address\n");
-		goto out;
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	}
-
-	dev_dbg(mci->dev, "Received attach interrupt, chg_type = %d\n", mci->psy_usb_type);
-	if (mci->usb2) {
-		cancel_delayed_work(&mci->release_dpdm);
-		phy_set_mode_ext(mci->usb2, PHY_MODE_USB_DEVICE, 2);
-	}
-	if (last_usb_type != mci->psy_usb_type)
-		power_supply_changed(mci->psy);
-out:
-	mutex_unlock(&mci->chgdet_lock);
-	return IRQ_HANDLED;
 }
 
-static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
+/* J10 routes APSD to XMUSB350. Read its existing unbound client passively.
+ * Do not claim D+/D-, reconfigure the chip, or send a QC request.
+ */
+static int mt6360_j10_xm_type(void)
+{
+	struct device_node *np;
+	struct i2c_client *client;
+	int status = -ENODEV;
+
+	np = of_find_node_by_path(J10_XM350_PATH);
+	if (!np)
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	if (!of_device_is_available(np) || !of_device_is_compatible(np, "xm,xmusb350-charger"))
+		goto out;
+	client = of_find_i2c_device_by_node(np);
+	if (!client)
+		goto out;
+	if (device_trylock(&client->dev)) {
+		if (device_is_registered(&client->dev) && !client->dev.driver &&
+		    client->dev.of_node == np && client->adapter->nr == 9 &&
+		    client->addr == 0x35 &&
+		    i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_READ_WORD_DATA))
+			status = i2c_smbus_read_word_data(client, J10_XM350_STATUS);
+		device_unlock(&client->dev);
+	}
+	put_device(&client->dev);
+out:
+	of_node_put(np);
+	/* Only exact, error-free QC35_SDP/CDP/DCP are eligible. */
+	switch (status) {
+	case 3:
+		return POWER_SUPPLY_USB_TYPE_SDP;
+	case 4:
+		return POWER_SUPPLY_USB_TYPE_CDP;
+	case 5:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	default:
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
+static bool mt6360_j10_battery_ok(void)
+{
+	struct power_supply *bat = power_supply_get_by_name("battery");
+	union power_supply_propval val = {};
+	bool ok;
+
+	if (!bat)
+		return false;
+	ok = !power_supply_get_property(bat, POWER_SUPPLY_PROP_PRESENT, &val) &&
+		val.intval == 1 &&
+		!power_supply_get_property(bat, POWER_SUPPLY_PROP_HEALTH, &val) &&
+		val.intval == POWER_SUPPLY_HEALTH_GOOD &&
+		!power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &val) &&
+		val.intval >= 150 && val.intval < 420;
+	power_supply_put(bat);
+	return ok;
+}
+
+static bool mt6360_j10_input_ok(struct mt6360_chg_info *mci, int type)
+{
+	union power_supply_propval val;
+	unsigned int ctrl, stat;
+	bool online;
+	int uv;
+
+	if (!mci->vbus || !mt6360_j10_battery_ok() ||
+	    mt6360_charger_get_cv(mci, &val) || val.intval > J10_CV_UV ||
+	    mt6360_charger_get_ichg(mci, &val) || val.intval > 2000000)
+		return false;
+	/* MT6360 VBUSDIV5 scale is 6250 uV per count. */
+	if (iio_read_channel_processed(mci->vbus, &uv) || uv < 4750000 || uv > 5250000)
+		return false;
+	if (regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &ctrl) ||
+	    (ctrl & (MT6360_FSLP_MASK | MT6360_OPA_MODE_MASK)) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT1, &stat) ||
+	    (stat & (MT6360_MIVR_EVT_MASK | MT6360_CHG_TREG_MASK)) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT, &stat) ||
+	    (stat & MT6360_CHG_STAT_MASK) != BIT(MT6360_CHG_STAT_SHFT))
+		return false;
+
+	/* The ADC conversion sleeps. Re-check VBUS and type before raising. */
+	return mt6360_usb_type(mci) == type &&
+		!mt6360_get_chrdet_ext_stat(mci, &online) && online;
+}
+
+static int mt6360_j10_target(struct mt6360_chg_info *mci, int type)
+{
+	if ((type != POWER_SUPPLY_USB_TYPE_DCP && type != POWER_SUPPLY_USB_TYPE_CDP) ||
+	    mci->user_limit_ua <= J10_USB_UA || time_before(jiffies, mci->cool_until))
+		goto fallback;
+	if (!mt6360_j10_input_ok(mci, type)) {
+		/* Do not cycle rapidly on a weak cable or thermal boundary. */
+		if (mci->applied_ua > J10_USB_UA)
+			mci->cool_until = jiffies + 30 * HZ;
+		goto fallback;
+	}
+
+	/* Require two stable samples, then ramp 500 -> 1000 -> 1500 mA. */
+	if (mci->candidate != type) {
+		mci->candidate = type;
+		mci->raise_after = jiffies + 2 * HZ;
+		return J10_USB_UA;
+	}
+	if (time_before(jiffies, mci->raise_after))
+		return mci->applied_ua;
+	mci->raise_after = jiffies + 2 * HZ;
+	return min(mci->applied_ua + J10_USB_UA, J10_AC_UA);
+fallback:
+	mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	return J10_USB_UA;
+}
+
+static void mt6360_set_dpdm(struct mt6360_chg_info *mci, bool enable)
 {
 	int ret;
-	bool pwr_rdy;
+
+	if (!mci->usb2)
+		return;
+	cancel_delayed_work(&mci->release_dpdm);
+	ret = phy_set_mode_ext(mci->usb2, PHY_MODE_USB_DEVICE, enable ? 1 : 2);
+	if (!ret && enable) {
+		mci->dpdm_until = jiffies + msecs_to_jiffies(1500);
+		mod_delayed_work(system_wq, &mci->release_dpdm, msecs_to_jiffies(1500));
+	}
+}
+
+/* Threaded IRQs handle cable changes and drop the old limit immediately.
+ * Slow ADC and battery reads, and all increases, are confined to work.
+ */
+static void mt6360_detect(struct mt6360_chg_info *mci, bool poll)
+{
+	int type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	bool online, notify = false, retry = false;
+	int previous, ret, xm;
+	unsigned long delay = 0;
 
 	mutex_lock(&mci->chgdet_lock);
-	ret = mt6360_get_chrdet_ext_stat(mci, &pwr_rdy);
-	if (ret < 0)
+	if (mci->suspended)
 		goto out;
-	if (mci->pwr_rdy == pwr_rdy) {
-		dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy is same(%d)\n", pwr_rdy);
-		goto out;
+	if (!poll)
+		mci->retries = 0;
+	ret = mt6360_get_chrdet_ext_stat(mci, &online);
+	if (ret) {
+		retry = true;
+		goto apply;
 	}
-	mci->pwr_rdy = pwr_rdy;
-	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
-	if (!pwr_rdy) {
-		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	if (mci->pwr_rdy != online) {
+		mci->pwr_rdy = online;
+		mci->cool_until = jiffies;
+		mci->retries = 0;
+		notify = true;
+		mt6360_set_dpdm(mci, online);
+	}
+	/* A failed write must be retried even without another VBUS edge. */
+	if (mci->bc12_en != online || mci->bc12_error) {
+		ret = regmap_update_bits(mci->regmap, MT6360_PMU_DEVICE_TYPE,
+					 MT6360_USBCHGEN_MASK, online ? MT6360_USBCHGEN_MASK : 0);
+		mci->bc12_error = !!ret;
+		if (!ret)
+			mci->bc12_en = online;
+		retry = ret || online;
+		goto apply;
+	}
+	if (!online)
+		goto apply;
+
+	type = mt6360_usb_type(mci);
+	if (type != POWER_SUPPLY_USB_TYPE_UNKNOWN)
+		mt6360_set_dpdm(mci, false);
+	if (mci->j10) {
+		xm = poll ? mt6360_j10_xm_type() : POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		/* Either detector may veto a higher limit. */
+		if (xm == POWER_SUPPLY_USB_TYPE_SDP)
+			type = POWER_SUPPLY_USB_TYPE_SDP;
+		else if (type != POWER_SUPPLY_USB_TYPE_SDP && type != xm)
+			type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+	retry = type == POWER_SUPPLY_USB_TYPE_UNKNOWN;
+apply:
+	if (mci->j10) {
+		previous = mci->applied_ua;
+		ret = mt6360_j10_apply(mci, mt6360_j10_target(mci,
+					poll ? type : POWER_SUPPLY_USB_TYPE_UNKNOWN));
+		if (ret) {
+			dev_warn_ratelimited(mci->dev, "AICR update failed: %d\n", ret);
+			mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			ret = mt6360_j10_apply(mci, J10_USB_UA);
+			retry = true;
+		}
+		notify |= previous != mci->applied_ua;
+		if (mci->pwr_rdy || ret)
+			delay = poll ? 2 * HZ : msecs_to_jiffies(350);
+	}
+
+	if (mci->psy_usb_type != type) {
+		WRITE_ONCE(mci->psy_usb_type, type);
+		notify = true;
+	}
+	if (notify)
 		power_supply_changed(mci->psy);
 
+	if (retry && mci->retries < 5) {
+		mci->retries++;
+		delay = msecs_to_jiffies(350);
 	}
-	if (mci->usb2) {
-		cancel_delayed_work(&mci->release_dpdm);
-		ret = phy_set_mode_ext(mci->usb2, PHY_MODE_USB_DEVICE,
-				       pwr_rdy ? 1 : 2);
-		if (!ret && pwr_rdy) {
-			mci->dpdm_until = jiffies + msecs_to_jiffies(1500);
-			mod_delayed_work(system_wq, &mci->release_dpdm,
-					 msecs_to_jiffies(1500));
-		}
-	}
-	ret = regmap_update_bits(mci->regmap,
-				 MT6360_PMU_DEVICE_TYPE,
-				 MT6360_USBCHGEN_MASK,
-				 pwr_rdy ? MT6360_USBCHGEN_MASK : 0);
-	if (ret < 0)
-		goto out;
-	mci->bc12_en = pwr_rdy;
+	if (delay)
+		mod_delayed_work(system_wq, &mci->chrdet_work, delay);
 out:
 	mutex_unlock(&mci->chgdet_lock);
 }
 
 static void mt6360_chrdet_work(struct work_struct *work)
 {
-	struct mt6360_chg_info *mci = (struct mt6360_chg_info *)container_of(
-				     work, struct mt6360_chg_info, chrdet_work);
+	struct mt6360_chg_info *mci = container_of(to_delayed_work(work),
+						 struct mt6360_chg_info, chrdet_work);
 
-	mt6360_handle_chrdet_ext_evt(mci);
+	mt6360_detect(mci, true);
 }
 
-static irqreturn_t mt6360_pmu_chrdet_ext_evt_handler(int irq, void *data)
+static irqreturn_t mt6360_charger_irq(int irq, void *data)
 {
-	struct mt6360_chg_info *mci = data;
-
-	mt6360_handle_chrdet_ext_evt(mci);
+	mt6360_detect(data, false);
 	return IRQ_HANDLED;
 }
 
@@ -744,8 +967,8 @@ static int mt6360_chg_irq_register(struct platform_device *pdev)
 		const char *name;
 		irq_handler_t handler;
 	} irq_descs[] = {
-		{ "attach_i", mt6360_pmu_attach_i_handler },
-		{ "chrdet_ext_evt", mt6360_pmu_chrdet_ext_evt_handler }
+		{ "attach_i", mt6360_charger_irq },
+		{ "chrdet_ext_evt", mt6360_charger_irq }
 	};
 	int i, ret;
 
@@ -794,6 +1017,14 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
 				 MT6360_USBCHGEN_MASK, 0);
 	if (ret)
 		return dev_err_probe(mci->dev, ret, "%s: Failed to disable bc12\n", __func__);
+	if (mci->j10) {
+		/* Clamp stale bootloader limits before switching to AICR. */
+		mci->applied_ua = J10_USB_UA;
+		mci->user_limit_ua = J10_AC_UA;
+		ret = mt6360_j10_apply(mci, J10_USB_UA);
+		if (ret)
+			return dev_err_probe(mci->dev, ret, "Failed to set safe AICR\n");
+	}
 	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
 				 MT6360_IINLMTSEL_MASK,
 				 MT6360_IINLMTSEL_AICR <<
@@ -813,6 +1044,50 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
 		return dev_err_probe(mci->dev, ret,
 				     "%s: Failed to config otg oc to 3A\n", __func__);
 	return 0;
+}
+
+static int mt6360_charger_suspend(struct device *dev)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+	int ret;
+
+	if (!mci->j10)
+		return 0;
+
+	/* No temperature or cable polling until the bus is resumed. */
+	mutex_lock(&mci->chgdet_lock);
+	mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	ret = mt6360_j10_apply(mci, J10_USB_UA);
+	if (!ret)
+		mci->suspended = true;
+	mutex_unlock(&mci->chgdet_lock);
+	if (ret)
+		return ret;
+	cancel_delayed_work_sync(&mci->chrdet_work);
+	return 0;
+}
+
+static int mt6360_charger_resume(struct device *dev)
+{
+	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
+
+	if (mci->j10) {
+		mutex_lock(&mci->chgdet_lock);
+		mci->suspended = false;
+		mci->retries = 0;
+		mod_delayed_work(system_wq, &mci->chrdet_work, 0);
+		mutex_unlock(&mci->chgdet_lock);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6360_charger_pm_ops, mt6360_charger_suspend,
+				mt6360_charger_resume);
+
+static void mt6360_charger_shutdown(struct platform_device *pdev)
+{
+	if (mt6360_charger_suspend(&pdev->dev))
+		dev_warn(&pdev->dev, "Failed to restore safe AICR\n");
 }
 
 static int mt6360_charger_probe(struct platform_device *pdev)
@@ -855,9 +1130,17 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		}
 	}
 
-	ret = devm_work_autocancel(mci->dev, &mci->chrdet_work, mt6360_chrdet_work);
-	if (ret)
-		return ret;
+	mci->j10 = of_machine_is_compatible("xiaomi,cezanne");
+	if (mci->j10) {
+		mci->vinovp = min(mci->vinovp, 6500000U);
+		mci->vbus = devm_iio_channel_get(mci->dev, "vbus");
+		if (IS_ERR(mci->vbus)) {
+			if (PTR_ERR(mci->vbus) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(mci->dev, "VBUS ADC unavailable, keeping USB limit\n");
+			mci->vbus = NULL;
+		}
+	}
 
 	ret = mt6360_chg_init_setting(mci);
 	if (ret)
@@ -873,6 +1156,10 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(mci->psy),
 				     "Failed to register power supply dev\n");
 
+	/* Finish work before unregistering the power supply on probe failure. */
+	ret = devm_delayed_work_autocancel(mci->dev, &mci->chrdet_work, mt6360_chrdet_work);
+	if (ret)
+		return ret;
 
 	ret = mt6360_chg_irq_register(pdev);
 	if (ret)
@@ -885,7 +1172,7 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	if (IS_ERR(mci->otg_rdev))
 		return PTR_ERR(mci->otg_rdev);
 
-	schedule_work(&mci->chrdet_work);
+	schedule_delayed_work(&mci->chrdet_work, 0);
 
 	return 0;
 }
@@ -906,8 +1193,11 @@ static struct platform_driver mt6360_charger_driver = {
 	.driver = {
 		.name = "mt6360-chg",
 		.of_match_table = of_match_ptr(mt6360_charger_of_id),
+		.pm = pm_sleep_ptr(&mt6360_charger_pm_ops),
 	},
 	.probe = mt6360_charger_probe,
+	.remove = mt6360_charger_shutdown,
+	.shutdown = mt6360_charger_shutdown,
 	.id_table = mt6360_charger_id,
 };
 module_platform_driver(mt6360_charger_driver);

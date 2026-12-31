@@ -1,0 +1,63 @@
+# Cezanne MT6360 5 V input policy
+
+From the modules root, run `bash cezanne/charge/test.sh`. Pass a merged
+DTB as the first argument to check the board, XMUSB350, VBUS ADC and OVP
+wiring. The test compiles the driver's register helpers, detection logic
+and PM callbacks against mock hardware with undefined-behavior checks.
+It requires a host C compiler and, for the DTB checks, fdtget.
+
+The MT6360 driver uses VBUSDIV5 from the MT6360 ADC. It only reads the
+XMUSB350 status word on the existing unbound 9-0035 client. Loading the
+standalone XMUSB350 monitor will prevent a rise above the USB ceiling.
+The driver never switches D+/D- on J10 or requests a higher voltage.
+
+The USB ceiling is 500 mA. The driver retains a lower boot limit and
+honors a lower input_current_limit across cable changes. The smallest
+representable setting is 100 mA. A request below that returns ERANGE.
+Use the charger's ONLINE control for force sleep.
+
+For a higher ceiling, both detectors must agree on DCP or CDP. The
+battery must be present, healthy and between 15 °C inclusive and 42 °C
+exclusive. VBUS must be 4.75–5.25 V. The charger must be charging with
+no OTG, force sleep, MIVR or thermal regulation active. The driver checks
+that CV is at most 4.45 V and ICHG at most 2 A. It never automatically
+increases either setting. After two stable samples, the input ceiling
+can rise in 500 mA steps at two-second intervals up to 1.5 A. A bad
+sample under load returns to the USB ceiling with a 30-second holdoff
+for voltage, battery or charger safety checks. Suspend also drops the
+limit because that stops active monitoring.
+
+## Hardware acceptance
+
+Check disconnect, a PC USB port and a known 5 V charger, each under
+display load and at idle. Verify the reported USB type, charger online,
+input_current_limit, input_voltage_limit, constant_charge_current and
+constant_charge_voltage. Compare battery temperature, current_avg and
+charge_counter over time with the MT6360 VBUSDIV5 and IBUS readings
+using each channel's live raw value and scale. CURRENT_MAX exposes
+the programmed ceiling while connected. Actual input current and net
+battery current require separate measurements.
+
+On a PC, confirm enumeration and an input ceiling at or below 500 mA.
+On a dedicated port, verify both detectors, the ramp and the fallback
+on unplug. Check suspend and resume, then switch back to the PC. A
+passing host test does not establish charging speed, real detector
+agreement or live thermal behavior.
+
+## J10 v4 observations
+
+Build 069 read LK battery ID 2 and the XWD profile with five temperature
+bins. The pack is rated at 4500 mAh. The temperature input measured
+1022 mV at a 2809 mV reference and the driver reported about 37 °C.
+The phone enumerated on a PC as SDP. The input limit and programmed
+charge current were both 500 mA. Measured input current was about 420 mA.
+The voltage limit was 4.35 V and input regulation was set to 4.5 V.
+
+At idle with the display off, the gauge accumulator advanced by 3.0 mAh
+in 235 seconds, equivalent to 46 mA into the battery. Under display load,
+the pack could supply additional current. Android then reported the USB
+connection with a battery status of Not charging. Use the raw gauge
+accumulator for this test because charge_counter is estimated from SOC.
+
+DCP and CDP transitions have only been exercised with the mock hardware.
+High voltage operation and the charge pump are outside this driver.
