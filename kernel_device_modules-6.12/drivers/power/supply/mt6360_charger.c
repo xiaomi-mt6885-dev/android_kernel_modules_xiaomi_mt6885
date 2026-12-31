@@ -42,6 +42,7 @@
 #define MT6360_OPA_MODE_SHFT	(0)
 #define MT6360_OPA_MODE_MASK	BIT(MT6360_OPA_MODE_SHFT)
 /* MT6360_PMU_CHG_CTRL2 */
+#define MT6360_CHG_EN_MASK	BIT(0)
 #define MT6360_IINLMTSEL_SHFT	(2)
 #define MT6360_IINLMTSEL_MASK	GENMASK(3, 2)
 /* MT6360_PMU_CHG_CTRL3 */
@@ -113,6 +114,7 @@
 /* Stock J10 SwitchCharging2 uses these 5 V input ceilings. */
 #define J10_USB_UA		500000
 #define J10_AC_UA		1500000
+#define J10_ICHG_MAX_UA		2000000
 #define J10_CV_UV		4450000
 #define J10_XM350_STATUS	0x11
 #define J10_XM350_PATH		"/i2c9@11CB1000/xmusb350-charger@35"
@@ -154,6 +156,7 @@ struct mt6360_chg_info {
 	unsigned int retries;
 	bool bc12_error;
 	bool j10;
+	int last_status;
 	bool suspended;
 	struct iio_channel *vbus;
 	int user_limit_ua;
@@ -210,6 +213,25 @@ static int mt6360_charger_get_online(struct mt6360_chg_info *mci,
 	return 0;
 }
 
+/* During an input suspend or an OTG transition CHG_STAT alone may
+ * still indicate progress. Use the same enable bits as the J10 PMU.
+ */
+static int mt6360_j10_charge_enabled(struct mt6360_chg_info *mci)
+{
+	unsigned int ctrl;
+	int ret;
+
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &ctrl);
+	if (ret)
+		return ret;
+	if (ctrl & (MT6360_FSLP_MASK | MT6360_OPA_MODE_MASK))
+		return 0;
+	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &ctrl);
+	if (ret)
+		return ret;
+	return !!(ctrl & MT6360_CHG_EN_MASK);
+}
+
 static int mt6360_charger_get_status(struct mt6360_chg_info *mci,
 				     union power_supply_propval *val)
 {
@@ -236,12 +258,22 @@ static int mt6360_charger_get_status(struct mt6360_chg_info *mci,
 		break;
 	case 0x1:
 		status = POWER_SUPPLY_STATUS_CHARGING;
+		if (mci->j10) {
+			ret = mt6360_j10_charge_enabled(mci);
+			if (ret < 0)
+				return ret;
+			if (!ret)
+				status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			ret = 0;
+		}
 		break;
 	case 0x2:
 		status = POWER_SUPPLY_STATUS_FULL;
 		break;
 	default:
-		ret = -EIO;
+		if (!mci->j10)
+			return -EIO;
+		status = POWER_SUPPLY_STATUS_NOT_CHARGING;
 	}
 out:
 	if (!ret)
@@ -299,7 +331,7 @@ static int mt6360_charger_get_ichg(struct mt6360_chg_info *mci,
 static int mt6360_charger_get_max_ichg(struct mt6360_chg_info *mci,
 				       union power_supply_propval *val)
 {
-	val->intval = MT6360_ICHG_MAX;
+	val->intval = mci->j10 ? J10_ICHG_MAX_UA : MT6360_ICHG_MAX;
 	return 0;
 }
 
@@ -587,6 +619,10 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 		ret = mt6360_charger_set_online(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		if (mci->j10 && val->intval > J10_ICHG_MAX_UA) {
+			ret = -ERANGE;
+			break;
+		}
 		ret = mt6360_charger_set_ichg(mci, val);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
@@ -797,19 +833,18 @@ static bool mt6360_j10_battery_ok(void)
 static bool mt6360_j10_input_ok(struct mt6360_chg_info *mci, int type)
 {
 	union power_supply_propval val;
-	unsigned int ctrl, stat;
+	unsigned int stat;
 	bool online;
 	int uv;
 
 	if (!mci->vbus || !mt6360_j10_battery_ok() ||
 	    mt6360_charger_get_cv(mci, &val) || val.intval > J10_CV_UV ||
-	    mt6360_charger_get_ichg(mci, &val) || val.intval > 2000000)
+	    mt6360_charger_get_ichg(mci, &val) || val.intval > J10_ICHG_MAX_UA)
 		return false;
 	/* MT6360 VBUSDIV5 scale is 6250 uV per count. */
 	if (iio_read_channel_processed(mci->vbus, &uv) || uv < 4750000 || uv > 5250000)
 		return false;
-	if (regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &ctrl) ||
-	    (ctrl & (MT6360_FSLP_MASK | MT6360_OPA_MODE_MASK)) ||
+	if (mt6360_j10_charge_enabled(mci) != 1 ||
 	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT1, &stat) ||
 	    (stat & (MT6360_MIVR_EVT_MASK | MT6360_CHG_TREG_MASK)) ||
 	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT, &stat) ||
@@ -930,6 +965,18 @@ apply:
 			delay = poll ? 2 * HZ : msecs_to_jiffies(350);
 	}
 
+	/* Charge termination and faults do not cause a VBUS or BC1.2
+	 * transition. Report changes from the existing poll, once each.
+	 */
+	if (mci->j10 && poll && mci->pwr_rdy) {
+		union power_supply_propval status;
+
+		if (!mt6360_charger_get_status(mci, &status) &&
+		    mci->last_status != status.intval) {
+			mci->last_status = status.intval;
+			notify = true;
+		}
+	}
 	if (mci->psy_usb_type != type) {
 		WRITE_ONCE(mci->psy_usb_type, type);
 		notify = true;

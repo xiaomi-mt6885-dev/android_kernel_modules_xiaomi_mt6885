@@ -15,6 +15,9 @@ awk '
   /^static DEFINE_SIMPLE_DEV_PM_OPS/ { emit=0 }
   emit
 ' "$driver" > "$tmp/driver.inc"
+awk '/^static int j10_battery_status\(/ { emit=1 }
+     /^static int bs_psy_get_property\(/ { emit=0 }
+     emit' "${driver%/*}/mtk-battery-manager.c" >> "$tmp/driver.inc"
 cc -I"$tmp" -std=gnu11 -O2 -Wall -Werror -fsanitize=undefined \
     -fno-sanitize-recover=all cezanne/charge/test.c -o "$tmp/test"
 "$tmp/test"

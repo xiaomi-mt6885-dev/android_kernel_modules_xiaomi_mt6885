@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 
+typedef long long s64;
+#define div_s64(x, y) ((x) / (y))
+#define min_t(t, x, y) min((t)(x), (t)(y))
+#define IS_ERR_OR_NULL(p) (!(p))
 typedef unsigned char u8;
 typedef unsigned int u32;
 #define BIT(n) (1U << (n))
@@ -57,7 +61,7 @@ enum power_supply_property {
 enum {
 	POWER_SUPPLY_USB_TYPE_UNKNOWN, POWER_SUPPLY_USB_TYPE_SDP,
 	POWER_SUPPLY_USB_TYPE_DCP, POWER_SUPPLY_USB_TYPE_CDP,
-	POWER_SUPPLY_STATUS_DISCHARGING, POWER_SUPPLY_STATUS_NOT_CHARGING,
+	POWER_SUPPLY_STATUS_UNKNOWN, POWER_SUPPLY_STATUS_DISCHARGING, POWER_SUPPLY_STATUS_NOT_CHARGING,
 	POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL, POWER_SUPPLY_CHARGE_TYPE_FAST,
 	POWER_SUPPLY_CHARGE_TYPE_TRICKLE, POWER_SUPPLY_CHARGE_TYPE_NONE,
 };
@@ -69,6 +73,11 @@ struct device_node {};
 struct iio_channel {};
 struct regmap {};
 struct power_supply { struct mt6360_chg_info *mci; };
+struct mtk_battery { bool is_probe_done, disableGM30, bat_plug_out; };
+struct mtk_battery_manager {
+	struct { struct power_supply *chg_psy; } bs_data;
+	struct mtk_battery *gm1;
+};
 struct device { void *driver; struct device_node *of_node; struct mt6360_chg_info *mci; };
 struct i2c_adapter { int nr; };
 struct i2c_client { struct device dev; struct i2c_adapter *adapter; int addr; };
@@ -132,12 +141,15 @@ static int i2c_smbus_read_word_data(struct i2c_client *c, int reg)
 	xm_reads++;
 	return xm_status;
 }
+static int mt6360_charger_get_property(struct power_supply *psy,
+				       enum power_supply_property prop, union power_supply_propval *v);
 static int power_supply_get_property(struct power_supply *bat, int prop,
 				     union power_supply_propval *v)
 {
 	if (prop == supply_err)
 		return -EIO;
 	switch (prop) {
+	case POWER_SUPPLY_PROP_STATUS: return mt6360_charger_get_property(bat, prop, v);
 	case POWER_SUPPLY_PROP_TEMP: v->intval = temp; break;
 	case POWER_SUPPLY_PROP_PRESENT: v->intval = present; break;
 	case POWER_SUPPLY_PROP_HEALTH: v->intval = health; break;
@@ -177,6 +189,7 @@ static void setup(int start, bool j10)
 					  .dev = &dev, .vinovp = 6500000 };
 	psy.mci = dev.mci = &state;
 	memset(regs, 0, sizeof(regs));
+	regs[0x312] = BIT(0); /* CHG_EN */
 	regs[0x313] = ((start - 100000) / 50000) << 2;
 	regs[0x314] = 55 << 1; /* 4.45 V */
 	regs[0x317] = 4 << 2; /* 500 mA */
@@ -241,7 +254,7 @@ static void check_types(void)
 
 static void check_faults(void)
 {
-	static const int bad_reads[] = { 0x3e7, 0x327, 0x3e0, 0x311, 0x34a, 0x314, 0x317 };
+	static const int bad_reads[] = { 0x3e7, 0x327, 0x3e0, 0x311, 0x312, 0x34a, 0x314, 0x317 };
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(bad_reads); ++i) {
@@ -261,11 +274,13 @@ static void check_faults(void)
 	DROP_ON(supply_err = POWER_SUPPLY_PROP_PRESENT);
 	DROP_ON(regs[0x311] = BIT(3));
 	DROP_ON(regs[0x311] = BIT(0));
+	DROP_ON(regs[0x312] &= ~BIT(0));
 	DROP_ON(regs[0x3e0] = BIT(4));
 	DROP_ON(regs[0x3e0] = BIT(6));
 	DROP_ON(regs[0x34a] = 3 << 6);
 	DROP_ON(regs[0x34a] = 2 << 6);
 	DROP_ON(regs[0x317] = 20 << 2);
+	assert(get(POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT) == 2100000);
 	DROP_ON(regs[0x314] = 56 << 1);
 	DROP_ON(client_fake.dev.driver = &dev);
 	DROP_ON(xm_status = -EIO);
@@ -310,6 +325,41 @@ static void check_faults(void)
 		assert(tick(true, 350) == 500000);
 	assert(delay_ms == 2000);
 	puts("PASS temperature, VBUS, MIVR/TREG, offline, suspend input, OTG, fault injection, recovery and cooldown");
+}
+
+static void check_ichg(void)
+{
+	const enum power_supply_property ichg = POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT;
+	const enum power_supply_property max_ichg =
+		POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX;
+	int before;
+
+	to_ac();
+	before = writes;
+	assert(set(ichg, 2000001) == -ERANGE);
+	assert(set(ichg, INT_MAX) == -ERANGE);
+	assert(writes == before && get(ichg) == 500000);
+	assert(get(max_ichg) == 2000000);
+	assert(!set(ichg, 2000000) && get(ichg) == 2000000);
+	assert(tick(true, 2000) == 1500000);
+	assert(!set(ichg, 0) && get(ichg) == 100000);
+	assert(!set(ichg, 99999) && get(ichg) == 100000);
+
+	/* Reconnecting DCP may raise AICR but must preserve a lower ICHG. */
+	assert(!set(ichg, 300000));
+	regs[0x3e7] = 0;
+	assert(tick(false, 1) == 500000);
+	regs[0x3e7] = BIT(4);
+	assert(tick(false, 1) == 500000);
+	assert(tick(true, 350) == 500000);
+	assert(tick(true, 2000) == 1000000);
+	assert(tick(true, 2000) == 1500000);
+	assert(get(ichg) == 300000);
+
+	setup(500000, false);
+	assert(get(max_ichg) == 5000000);
+	assert(!set(ichg, 5000000) && get(ichg) == 5000000);
+	puts("PASS J10 ICHG ceiling, rejected writes, minimum, DCP reconnect and generic ICHG");
 }
 
 static void check_limits(void)
@@ -365,10 +415,71 @@ static void check_limits(void)
 	puts("PASS signed writes, CV/MIVR, 117 user caps, inherited limits, PM and non-J10 control");
 }
 
+static void check_battery_status(void)
+{
+	struct mtk_battery gm = { .is_probe_done = true };
+	struct mtk_battery_manager bm = { .bs_data.chg_psy = &psy, .gm1 = &gm };
+	union power_supply_propval val;
+	int before;
+
+	setup(500000, true);
+	regs[0x327] = 2 << 4;
+	xm_status = 3;
+	tick(false, 0);
+	tick(true, 350);
+	before = events;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_CHARGING);
+	assert(j10_seconds_to_full(9, 45000, -10) == 0);
+	assert(j10_seconds_to_full(9, 45000, 0) == 0);
+	assert(j10_seconds_to_full(9, 45000, 5000) == 29484);
+	assert(j10_seconds_to_full(100, 45000, 5000) == 0);
+	assert(j10_seconds_to_full(0, INT_MAX, 1) == INT_MAX);
+	assert(tick(true, 2000) == 500000 && events == before);
+	regs[0x34a] = 2 << 6;
+	assert(tick(true, 2000) == 500000 && events == before + 1);
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_FULL);
+	assert(tick(true, 2000) == 500000 && events == before + 1);
+	regs[0x34a] = 3 << 6;
+	assert(tick(true, 2000) == 500000 && events == before + 2);
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	regs[0x34a] = 0;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	regs[0x34a] = 1 << 6;
+	regs[0x311] = BIT(3);
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	regs[0x311] = BIT(0);
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	regs[0x311] = 0;
+	regs[0x312] &= ~BIT(0);
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	regs[0x312] |= BIT(0);
+	assert(tick(true, 2000) == 500000 && events == before + 3);
+	gm.bat_plug_out = true;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	gm.bat_plug_out = false;
+	gm.is_probe_done = false;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_UNKNOWN);
+	gm.is_probe_done = true;
+	read_err = 0x312;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_UNKNOWN);
+	read_err = 0;
+	regs[0x3e7] = 0;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_DISCHARGING);
+	bm.bs_data.chg_psy = NULL;
+	assert(j10_battery_status(&bm) == POWER_SUPPLY_STATUS_UNKNOWN);
+
+	setup(500000, false);
+	regs[0x34a] = 3 << 6;
+	assert(mt6360_charger_get_status(&state, &val) == -EIO);
+	puts("PASS J10 status, full, charge fault, OTG, disabled, detach, notifications and time to full");
+}
+
 int main(void)
 {
+	check_battery_status();
 	check_types();
 	check_faults();
 	check_limits();
+	check_ichg();
 	return 0;
 }

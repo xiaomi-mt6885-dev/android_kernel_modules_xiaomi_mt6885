@@ -1096,28 +1096,27 @@ static int bm_update_psy_property(struct mtk_battery *gm, enum bm_psy_prop prop)
 	return ret_val;
 }
 
-/* CHG_STAT is the buck charger's state. With a USB host the system
- * load can consume the entire input and draw the rest from the cell.
- * Keep USB online, but report the direction measured by the fuel gauge.
+/* J10 reports the charger state to Android. A USB host can power the
+ * system while the cell briefly supplies peak load. Keep the signed net
+ * current separate, and use it only for the time-to-full estimate.
  */
-static int j10_battery_status(struct mtk_battery_manager *bm, int *avg)
+static int j10_battery_status(struct mtk_battery_manager *bm)
 {
 	struct power_supply *src = READ_ONCE(bm->bs_data.chg_psy);
-	union power_supply_propval v;
 	struct mtk_battery *gm = bm->gm1;
-	int sample = 0;
+	union power_supply_propval v;
 
 	if (IS_ERR_OR_NULL(src) ||
 	    power_supply_get_property(src, POWER_SUPPLY_PROP_STATUS, &v))
 		return POWER_SUPPLY_STATUS_UNKNOWN;
-	if (v.intval != POWER_SUPPLY_STATUS_CHARGING)
-		return v.intval;
-	if (!gm || !gm->is_probe_done || gm->disableGM30 || gm->bat_plug_out ||
-	    gauge_get_property_control(gm, GAUGE_PROP_AVERAGE_CURRENT, &sample, 1) < 0)
-		return POWER_SUPPLY_STATUS_UNKNOWN;
-	*avg = sample;
-	return sample > 0 ? POWER_SUPPLY_STATUS_CHARGING :
-			    POWER_SUPPLY_STATUS_NOT_CHARGING;
+	if (v.intval == POWER_SUPPLY_STATUS_CHARGING ||
+	    v.intval == POWER_SUPPLY_STATUS_FULL) {
+		if (!gm || !gm->is_probe_done || gm->disableGM30)
+			return POWER_SUPPLY_STATUS_UNKNOWN;
+		if (gm->bat_plug_out)
+			return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	}
+	return v.intval;
 }
 
 /* Qmax is in 0.1 mAh and the gauge reports 0.1 mA. */
@@ -1152,7 +1151,7 @@ static int bs_psy_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		if (of_machine_is_compatible("xiaomi,cezanne")) {
-			val->intval = j10_battery_status(bm, &curr_avg);
+			val->intval = j10_battery_status(bm);
 			break;
 		}
 		/* The legacy manager cache may still say charging on detach.
@@ -1311,8 +1310,13 @@ static int bs_psy_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
 		if (of_machine_is_compatible("xiaomi,cezanne")) {
-			if (j10_battery_status(bm, &curr_avg) == POWER_SUPPLY_STATUS_CHARGING)
-				qmax = bm_update_psy_property(bm->gm1, QMAX_DESIGN);
+			if (j10_battery_status(bm) != POWER_SUPPLY_STATUS_CHARGING ||
+			    gauge_get_property_control(bm->gm1, GAUGE_PROP_AVERAGE_CURRENT,
+						       &curr_avg, 1) < 0 || curr_avg <= 0) {
+				val->intval = 0;
+				break;
+			}
+			qmax = bm_update_psy_property(bm->gm1, QMAX_DESIGN);
 			val->intval = j10_seconds_to_full(bs_data->bat_capacity, qmax, curr_avg);
 			break;
 		}

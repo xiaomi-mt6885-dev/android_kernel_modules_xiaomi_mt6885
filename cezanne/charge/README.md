@@ -16,7 +16,14 @@ honors a lower input_current_limit across cable changes. The smallest
 representable setting is 100 mA. A request below that returns ERANGE.
 Use the charger's ONLINE control for force sleep.
 
-For a higher ceiling, both detectors must agree on DCP or CDP. The
+On J10, constant_charge_current_max reports 2 A. A write above 2 A to
+constant_charge_current (ICHG) returns ERANGE and leaves the existing
+setting untouched. Requests from zero through 100 mA select 100 mA as
+before. Cable changes and the input ramp preserve a lower ICHG setting.
+The driver reports the actual ICHG register even if firmware has left
+it above the ceiling. In that case the input ramp remains disabled.
+
+For a higher input ceiling, both detectors must agree on DCP or CDP. The
 battery must be present, healthy and between 15 °C inclusive and 42 °C
 exclusive. VBUS must be 4.75–5.25 V. The charger must be charging with
 no OTG, force sleep, MIVR or thermal regulation active. The driver checks
@@ -27,13 +34,27 @@ sample under load returns to the USB ceiling with a 30-second holdoff
 for voltage, battery or charger safety checks. Suspend also drops the
 limit because that stops active monitoring.
 
+## Charging state and current
+
+On J10, battery status follows MT6360 charge progress. Check CHG_EN,
+force sleep and OTG while progress is reported. A disabled or faulted
+charger reports Not charging. Missing VBUS reports Discharging. A register
+read failure yields Unknown. The existing detector poll sends a change
+event for charge termination, faults and recovery even with stable VBUS.
+
+The fuel gauge reports signed net current separately. A USB host may
+supply less power than the system consumes. Check current_avg and the raw
+CAR accumulator to measure the difference. When the average is zero or
+negative, time_to_full_now is zero. Android charge_counter still follows
+integer capacity, so it cannot resolve short intervals.
+
 ## Hardware acceptance
 
 Check disconnect, a PC USB port and a known 5 V charger, each under
 display load and at idle. Verify the reported USB type, charger online,
 input_current_limit, input_voltage_limit, constant_charge_current and
 constant_charge_voltage. Compare battery temperature, current_avg and
-charge_counter over time with the MT6360 VBUSDIV5 and IBUS readings
+mtk-gauge/coulomb_get over time with the MT6360 VBUSDIV5 and IBUS readings
 using each channel's live raw value and scale. CURRENT_MAX exposes
 the programmed ceiling while connected. Actual input current and net
 battery current require separate measurements.
@@ -61,3 +82,14 @@ accumulator for this test because charge_counter is estimated from SOC.
 
 DCP and CDP transitions have only been exercised with the mock hardware.
 High voltage operation and the charge pump are outside this driver.
+
+### Status regression on a USB host
+
+In a six-minute trace on 074, 18 of 36 readings showed Not charging
+while MT6360 reported Charging. Build 076 on the same 500 mA SDP
+matched the chip on all 24 samples in the initial trace. This included
+one deliberately suspended input. A separate check of the same transition
+showed Android battery status 2, 4, 2 and SystemUI mCharging true, false,
+true. VBUS remained present and both current limits stayed at 500 mA.
+These checks exercise status reporting only. They do not establish a
+positive net charge, dedicated-port performance or high voltage charging.
