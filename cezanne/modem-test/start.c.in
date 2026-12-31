@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <stdio.h>
+#include <stdbool.h>
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+#include <stdint.h>
+#define pr_err(...) ((void)0)
+#define pr_info(...) ((void)0)
+#define CCCI_NORMAL_LOG(...) ((void)0)
+#define CCCI_BOOTUP_LOG(...) ((void)0)
+#define CCCI_ERROR_LOG(...) ((void)0)
+#define CCCI_INIT_LOG(...) ((void)0)
+#define BIT(n) (1u << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define spin_lock_irqsave(a, b) ((b) = 0)
+#define spin_unlock_irqrestore(a, b) ((void)(b))
+#define atomic_set(a, v) (*(a) = (v))
+#define IS_ERR_OR_NULL(p) (!(p))
+#define MD_DBG_DUMP_AP_REG 1
+#define MD_SETTING_FIRST_BOOT 4
+#define IMG_MD 0
+enum { SMEM_USER_CCISM_MCU, SMEM_USER_CCISM_MCU_EXP, SMEM_USER_MAX };
+enum { CCIF_HIF_ID, DPMAIF_HIF_ID, CLDMA_HIF_ID };
+enum { BOOT_WAITING_FOR_HS1, READY, RESET, EXCEPTION, WAITING_TO_STOP, GATED };
+int machine = 1, devapc_check_flag, g_plat_inf, clk_on_cnt, clk_off_cnt, failclk = -1, clks;
+char trace[128], fail;
+int count;
+static inline int event(char n) {
+    assert(count + 1 < (int)sizeof(trace));
+    trace[count++] = n;
+    trace[count] = 0;
+    return fail == n ? -EIO : 0;
+}
+#define of_machine_is_compatible(x) machine
+struct dpmaif_clk_node {
+    int *clk_ref;
+    const char *clk_name;
+} ccif_clk_table[8], dpclk[3];
+int clk_prepare_enable(int *clk) {
+    assert(*clk == clks);
+    if (*clk == failclk)
+        return -EIO;
+    clks++;
+    return 0;
+}
+void clk_disable_unprepare(int *clk) {
+    clks--;
+    assert(*clk == clks);
+}
+#define udelay(n) ((void)0)
+struct ccci_smem_region {
+    unsigned id, size, flag;
+    void *base_ap_view_vir;
+} mem[3];
+struct ccci_smem_region *ccci_md_get_smem_by_user_id(int id) { return mem + id; }
+struct md_ccif_ctrl {
+    struct {
+        int md_gen;
+    } plat_val;
+};
+struct ccci_hif_ops {
+    int (*late_init)(unsigned char), (*start)(unsigned char), (*stop)(unsigned char),
+        (*pre_stop)(unsigned char);
+    void (*enable_irq)(unsigned char);
+};
+void *ccci_hif[3];
+struct ccci_hif_ops *ccci_hif_op[3];
+#define ccci_hif_set_clk_cg(...) ((void)0)
+#define ccci_hif_clear_all_queue(...) ((void)0)
+#define ccci_hif_hw_reset(...) ((void)0)
+#define ccci_hif_dump_status(...) ((void)0)
+#define ccci_hif_clear(...) ((void)0)
+#define ccmni_md_state_notify(...) ((void)0)
+struct ccci_modem;
+typedef int (*step)(struct ccci_modem *);
+struct plat {
+    step start_platform, power_on, let_md_go;
+    int (*power_off)(struct ccci_modem *, int);
+};
+struct hw {
+    struct plat *plat_ptr;
+};
+struct ccci_modem {
+    struct hw *hw_info;
+    struct {
+        struct {
+            int setting;
+        } config;
+        int md_dbg_dump_flag, is_in_ee_dump;
+    } per_md_data;
+    int reset_on_going, is_force_asserted;
+};
+#define md_sys1_sw_init(a) event('W')
+#define smem_md_state_notification(a) event('S')
+#define ccci_get_md_check_hdr_inf(...) event('I')
+#define wdt_enable_irq(a) event('E')
+#define ccci_hif_md_exception(...) ((void)0)
+#define MD_FLIGHT_MODE_ENTER 1
+int platform(struct ccci_modem *m) { return event('B'); }
+int power(struct ccci_modem *m) { return event('P'); }
+int off(struct ccci_modem *m, int timeout) { return event('O'); }
+int vector(struct ccci_modem *m) { return event('V'); }
+int init(unsigned char id) { return event('R'); }
+int start(unsigned char id) { return event("CDL"[id]); }
+void irq(unsigned char id) { event('Q'); }
+
+/* DRIVER_CODE */
+
+int main(void) {
+    struct md_ccif_ctrl ctrl = {{6297}};
+    mem[0] = (struct ccci_smem_region){0, 721 * 1024, 0, &ctrl};
+    mem[1] = (struct ccci_smem_region){1, 121 * 1024, 0, &ctrl};
+    mem[2].id = SMEM_USER_MAX;
+    assert(j10_check_ccif_rings(&ctrl) == 0);
+    mem[0].size = 720 * 1024 + 639;
+    assert(j10_check_ccif_rings(&ctrl) == -ENOSPC);
+    mem[0].size++;
+    mem[1].size = 120 * 1024 + 639;
+    assert(j10_check_ccif_rings(&ctrl) == -ENOSPC);
+    mem[1].size++;
+    assert(j10_check_ccif_rings(&ctrl) == 0);
+    mem[1].base_ap_view_vir = NULL;
+    assert(j10_check_ccif_rings(&ctrl) == -EINVAL);
+    assert(j10_validate_smem(mem) == -EFAULT);
+    mem[1].flag = SMF_NO_REMAP | SMF_NCLR_FIRST;
+    assert(!j10_validate_smem(mem));
+    mem[1].flag |= SMF_CLR_RESET;
+    assert(j10_validate_smem(mem) == -EFAULT);
+    int n[] = {0, 1, 2, 3, 4, 5, 6, 7};
+    for (int i = 0; i < 8; i++)
+        ccif_clk_table[i] = (struct dpmaif_clk_node){n + i, "test"};
+    dpclk[0] = ccif_clk_table[0];
+    dpclk[1] = ccif_clk_table[1];
+    for (int i = 0; i < 8; i++) {
+        failclk = i;
+        assert(ccif_set_clk_on(0) == -EIO);
+        assert(!clks && !devapc_check_flag);
+        if (i < 2) {
+            assert(dpmaif_set_clk(1, dpclk) == -EIO);
+            assert(!clks);
+        }
+    }
+    failclk = -1;
+    assert(!ccif_set_clk_on(0) && clks == 8 && devapc_check_flag);
+    clks = 0;
+    assert(!dpmaif_set_clk(1, dpclk) && clks == 2);
+    struct ccci_hif_ops op = {.late_init = init, .start = start, .enable_irq = irq};
+    struct plat p = {platform, power, vector, off};
+    struct hw hardware = {&p};
+    struct ccci_modem md = {.hw_info = &hardware};
+    for (int i = 0; i < 2; i++) {
+        assert(ccci_hif_state_notification(BOOT_WAITING_FOR_HS1) == -ENODEV);
+        assert(!count);
+        ccci_hif[i] = &op;
+        ccci_hif_op[i] = &op;
+    }
+    /* D = DPMAIF, W = install WDT, S = clear SMEM, R = prepare rings,
+     * B = BROM check and LK power-off, I = image metadata, C = CCIF,
+     * P = power on, V = boot vector, E = enable WDT, Q = enable CCIF IRQs.
+     */
+    const char *flow = "DWSRBICPVEQ";
+    for (const char *f = "DWSRBCPV"; *f; f++) {
+        count = 0;
+        fail = *f;
+        md.per_md_data.config.setting = MD_SETTING_FIRST_BOOT;
+        int rc = ccci_hif_state_notification(BOOT_WAITING_FOR_HS1);
+        if (!rc)
+            rc = md_cd_start(&md);
+        assert(rc == -EIO);
+        assert(count == strchr(flow, *f) - flow + 1 && !strncmp(trace, flow, count));
+    }
+    fail = 0;
+    count = 0;
+    md.per_md_data.config.setting = MD_SETTING_FIRST_BOOT;
+    assert(!ccci_hif_state_notification(BOOT_WAITING_FOR_HS1) && !md_cd_start(&md));
+    assert(!strcmp(trace, flow));
+    count = 0;
+    assert(!ccci_hif_state_notification(BOOT_WAITING_FOR_HS1) && !md_cd_start(&md));
+    assert(!strcmp(trace, "DSICPVEQ"));
+    fail = 'O';
+    assert(md_cd_stop(&md, 0) == -EIO);
+    machine = 0;
+    assert(md_cd_stop(&md, 0) == 0);
+    fail = 0;
+    count = 0;
+    md.per_md_data.config.setting = MD_SETTING_FIRST_BOOT;
+    assert(!ccci_hif_state_notification(BOOT_WAITING_FOR_HS1) && !md_cd_start(&md));
+    assert(!strcmp(trace, "CDWBIPVE"));
+    puts("J10 start: first boot, restart, missing HIF, 8 init faults, stop error, CONSYS "
+         "exception, 2 ring boundaries, 10 clock failures, non-J10 dispatch PASS");
+}

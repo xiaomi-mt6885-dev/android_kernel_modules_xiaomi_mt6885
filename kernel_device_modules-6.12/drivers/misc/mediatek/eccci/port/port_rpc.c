@@ -366,10 +366,11 @@ void get_dtsi_eint_node(void)
 		}
 		node = of_find_node_by_name(NULL,
 			eint_node_prop.name[i].node_name);
-		/* OF matches case exactly. Cannon uses the legacy lower-case
+		/* OF matches case exactly. These boards use a legacy lower-case
 		 * node name, while the modem requests the upper-case RPC name.
 		 */
-		if (!node && !i && of_machine_is_compatible("xiaomi,cannon"))
+		if (!node && !i && (of_machine_is_compatible("xiaomi,cannon") ||
+				    of_machine_is_compatible("xiaomi,cezanne")))
 			node = of_find_node_by_path("/md1_sim1_hot_plug_eint");
 		if (node != NULL) {
 			eint_node_prop.ExistFlag |= (1U << i);

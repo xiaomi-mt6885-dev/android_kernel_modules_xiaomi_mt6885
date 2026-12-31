@@ -19,6 +19,7 @@
 
 #include "mt-plat/mtk_ccci_common.h"
 #include "ccci_util_lib_main.h"
+#include "ccci_util_j10.h"
 #include "ccci_util_log.h"
 
 
@@ -546,6 +547,105 @@ static unsigned int s_md_c_smem_mpu_size;
 /* MD generation */
 static unsigned int s_md_gen;
 
+/*
+ * J10 MT6885 (4.14 ccci_modem.c, !CCCI_USE_DFD_OFFSET_0). The first
+ * 1006 KiB is a fixed ABI. LK v3 describes only the NC extensions and
+ * the cacheable regions. DFD is at +16 MiB, never at the start. Use the
+ * actual region spans, including holes, for the mappings and MPU sizes.
+ */
+#define J10_REGION(id, offset, size, flags) \
+	{ .inf = { (id), (offset), (size), 0, (flags), (offset) } }
+static struct rt_smem_region_lk_fmt j10_nc[] = {
+	J10_REGION(SMEM_USER_RAW_MDCCCI_DBG, 0, 2*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_MDSS_DBG, 2*SZ_1K, 14*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_RESERVED, 16*SZ_1K, 42*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_RUNTIME_DATA, 58*SZ_1K, 4*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_FORCE_ASSERT, 62*SZ_1K, SZ_1K, 0),
+	J10_REGION(SMEM_USER_LOW_POWER, 63*SZ_1K, 512, 0),
+	J10_REGION(SMEM_USER_RAW_DBM, 63*SZ_1K + 512, 512, 0),
+	J10_REGION(SMEM_USER_CCISM_SCP, 64*SZ_1K, 32*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_CCB_CTRL, 96*SZ_1K, 4*SZ_1K, SMEM_NO_CLR_FIRST),
+	J10_REGION(SMEM_USER_RAW_NETD, 100*SZ_1K, 8*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_USB, 108*SZ_1K, 4*SZ_1K, 0),
+	J10_REGION(SMEM_USER_RAW_AUDIO, 112*SZ_1K, 52*SZ_1K, SMEM_NO_CLR_FIRST),
+	J10_REGION(SMEM_USER_CCISM_MCU, 164*SZ_1K, 721*SZ_1K, 0),
+	J10_REGION(SMEM_USER_CCISM_MCU_EXP, 885*SZ_1K, 121*SZ_1K, 0),
+	J10_REGION(SMEM_USER_MD_WIFI_PROXY, SZ_1M, SZ_32K, 0),
+	J10_REGION(SMEM_USER_RAW_DFD, SZ_16M, SZ_8M, 0),
+};
+
+static struct rt_smem_region_lk_fmt j10_c[] = {
+	J10_REGION(SMEM_USER_RAW_MD_CONSYS, 0, 0x180000, SMEM_NO_CLR_FIRST | SMEM_ATTR_NO_MAP),
+	J10_REGION(SMEM_USER_MD_NVRAM_CACHE, 0x180000, 0x700000, 0),
+	J10_REGION(SMEM_USER_CCB_START, 0x900000, SZ_64M, 0),
+	J10_REGION(SMEM_USER_RAW_USIP, 0x4900000, 0x60000, SMEM_NO_CLR_FIRST),
+};
+#undef J10_REGION
+
+static int j10_smem_layout(void)
+{
+	struct nc_smem_update_node nc[3];
+	struct _csmem_item cache[5];
+	struct _smem_layout smem;
+	u32 i, j, count, mask, offset;
+	u64 cbase;
+
+	if (mtk_ccci_find_args_val("smem_layout", (u8 *)&smem, sizeof(smem)) != sizeof(smem) ||
+	    smem.ap_md1_smem_offset || smem.ap_md1_smem_size != 0x1800000 ||
+	    smem.total_smem_size != smem.ap_md1_smem_size ||
+	    !j10_md_reserved("ap_md_nc_smem", smem.base_addr, smem.total_smem_size) ||
+	    mtk_ccci_find_args_val("nc_smem_info_ext_num", (u8 *)&count, sizeof(count)) != sizeof(count) ||
+	    count != ARRAY_SIZE(nc) ||
+	    mtk_ccci_find_args_val("nc_smem_info_ext", (u8 *)nc, sizeof(nc)) != sizeof(nc))
+		return -EINVAL;
+
+	mask = 0;
+	for (i = 0; i < ARRAY_SIZE(nc); i++) {
+		if (nc[i].id == SMEM_USER_RAW_UDC_DATA && !nc[i].size)
+			continue;
+		for (j = ARRAY_SIZE(j10_nc) - 2; j < ARRAY_SIZE(j10_nc); j++)
+			if (nc[i].id == j10_nc[j].inf.id &&
+			    nc[i].ap_offset == j10_nc[j].inf.ap_offset &&
+			    nc[i].md_offset == nc[i].ap_offset &&
+			    nc[i].size == j10_nc[j].inf.size)
+				mask |= BIT(j - (ARRAY_SIZE(j10_nc) - 2));
+	}
+	if (mask != 3 ||
+	    mtk_ccci_find_args_val("md1_smem_cahce_offset", (u8 *)&offset, sizeof(offset)) != sizeof(offset) ||
+	    offset != SZ_128M ||
+	    mtk_ccci_find_args_val("md1_bank4_cache_layout", (u8 *)cache, sizeof(cache)) != sizeof(cache))
+		return -EINVAL;
+
+	cbase = cache[0].csmem_buffer_addr;
+	if (!j10_md_reserved("ap_md_c_smem", cbase, 0x4960000))
+		return -EINVAL;
+	mask = 0;
+	for (i = 0; i < ARRAY_SIZE(cache); i++) {
+		if (cache[i].item_cnt == SMEM_USER_RAW_UDC_DESCTAB && !cache[i].csmem_buffer_size)
+			continue;
+		for (j = 0; j < ARRAY_SIZE(j10_c); j++)
+			if (cache[i].item_cnt == j10_c[j].inf.id &&
+			    cache[i].md_offset == j10_c[j].inf.ap_offset &&
+			    cache[i].csmem_buffer_addr == cbase + cache[i].md_offset &&
+			    cache[i].csmem_buffer_size == j10_c[j].inf.size)
+				mask |= BIT(j);
+	}
+	if (mask != GENMASK(ARRAY_SIZE(j10_c) - 1, 0))
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(j10_nc); i++)
+		j10_nc[i].ap_phy = smem.base_addr + j10_nc[i].inf.ap_offset;
+	for (i = 0; i < ARRAY_SIZE(j10_c); i++) {
+		j10_c[i].ap_phy = cbase + j10_c[i].inf.ap_offset;
+		j10_c[i].inf.md_offset = offset + j10_c[i].inf.ap_offset;
+	}
+	s_md_nc_smem_tbl = j10_nc;
+	s_md_nc_smem_item_num = ARRAY_SIZE(j10_nc);
+	s_md_c_smem_tbl = j10_c;
+	s_md_c_smem_item_num = ARRAY_SIZE(j10_c);
+	return 0;
+}
+
 static void md_nc_smem_size_cal(struct rt_smem_region_lk_fmt tbl[], unsigned int num)
 {
 	unsigned int i;
@@ -554,7 +654,7 @@ static void md_nc_smem_size_cal(struct rt_smem_region_lk_fmt tbl[], unsigned int
 	for (i = 0; i < num; i++)
 		s_md_nc_smem_size += tbl[i].inf.size;
 
-	if (cannon_security_offset && num)
+	if ((cannon_security_offset || tbl == j10_nc) && num)
 		s_md_nc_smem_size = tbl[num - 1].inf.ap_offset + tbl[num - 1].inf.size;
 	s_md_nc_smem_mpu_size = s_md_nc_smem_size;
 }
@@ -567,6 +667,8 @@ static void md_c_smem_size_cal(struct rt_smem_region_lk_fmt tbl[], unsigned int 
 	for (i = 0; i < num; i++)
 		s_md_c_smem_size += tbl[i].inf.size;
 
+	if (tbl == j10_c && num)
+		s_md_c_smem_size = tbl[num - 1].inf.ap_offset + tbl[num - 1].inf.size;
 	s_md_c_smem_mpu_size = s_md_c_smem_size;
 }
 
@@ -704,7 +806,8 @@ static int map_phy_to_kernel(struct rt_smem_region_lk_fmt *tbl, u32 num)
 				ret = map_and_update_tbl(tbl, start_idx, i - 1, start_addr, size);
 				if (ret < 0)
 					return -1;
-			} else if (cannon_security_offset && tbl == s_md_nc_smem_tbl) {
+			} else if ((cannon_security_offset && tbl == s_md_nc_smem_tbl) ||
+				   tbl == j10_nc || tbl == j10_c) {
 				size = tbl[i].inf.ap_offset - tbl[start_idx].inf.ap_offset +
 					tbl[i].inf.size;
 			} else
@@ -754,7 +857,15 @@ int mtk_ccci_md_smem_layout_init(void)
 		pr_info("ccci: %s :get md generation fail(%d)\n", __func__, ret);
 
 	/* Get share memory layout */
-	ret = get_md_smem_layout_tbl_from_lk_tag();
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		if (s_md_gen != 6297 || j10_smem_layout()) {
+			pr_err("ccci: J10 LK shared memory layout mismatch\n");
+			return -EINVAL;
+		}
+		ret = 0;
+	} else {
+		ret = get_md_smem_layout_tbl_from_lk_tag();
+	}
 	if (ret < 0) {
 		pr_info("ccci: %s :get md smem layout from tag directly not support(%d)\n",
 			__func__, ret);
@@ -783,7 +894,11 @@ int mtk_ccci_md_smem_layout_init(void)
 		return -1;
 	}
 
-	get_sib_info_from_tag();
+	if (s_md_nc_smem_tbl == j10_nc)
+		pr_info("ccci: J10 LK layout validated, NC=%#x C=%#x\n",
+			s_md_nc_smem_size, s_md_c_smem_size);
+	else
+		get_sib_info_from_tag();
 	/* Show map result */
 	smem_layout_dump("MD non-cache", s_md_nc_smem_tbl, s_md_nc_smem_item_num);
 	smem_layout_dump("MD cache", s_md_c_smem_tbl, s_md_c_smem_item_num);

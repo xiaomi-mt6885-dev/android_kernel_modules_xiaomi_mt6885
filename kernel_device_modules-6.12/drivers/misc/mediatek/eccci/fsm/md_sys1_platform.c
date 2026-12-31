@@ -5,6 +5,7 @@
 
 #include <linux/delay.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/module.h>
@@ -523,6 +524,39 @@ static void md1_pmic_setting_init(struct platform_device *plat_dev)
 		}
 	}
 }
+/*
+ * MT6885 vendor code records MT6315 S3 VBUCK1/3/4 and MT6359P VPU
+ * (VRFDIG) at LK handoff. Do not apply the generic Gen97 defaults.
+ */
+static int j10_md_supplies(struct device *dev, bool restore)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(md_reg_table); i++) {
+		struct ccci_md_regulator *r = &md_reg_table[i];
+		int ret;
+
+		if (!strcmp(r->reg_name, "md-vmdfe"))
+			continue;
+		if (IS_ERR_OR_NULL(r->reg_ref))
+			return dev_err_probe(dev, r->reg_ref ? PTR_ERR(r->reg_ref) : -ENODEV,
+					     "no J10 %s supply\n", r->reg_name);
+		if (!restore) {
+			ret = regulator_get_voltage(r->reg_ref);
+			if (ret <= 0)
+				return ret ?: -ERANGE;
+			r->reg_vol0 = ret;
+			r->reg_vol1 = ret;
+			dev_info(dev, "J10 LK %s=%d uV\n", r->reg_name, ret);
+		} else {
+			ret = regulator_set_voltage(r->reg_ref, r->reg_vol0, r->reg_vol1);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
 static void dpsw_io_remap(void)
 {
 	dpsw_reg = ioremap_wc(0x1c0013B8, 0x4);
@@ -811,6 +845,13 @@ static void flight_mode_set_by_atf(struct ccci_modem *md,
 {
 	struct arm_smccc_res res;
 
+	/* MT6885 clkbuf_v1 uses CLKBUF_CONTROL / PLAT_CLKBUF_OP_FLIGHT_MODE. */
+	if (ap_plat_info == 6885) {
+		arm_smccc_smc(0xc2000520, 1, flightMode, 0, 0, 0, 0, 0, &res);
+		CCCI_BOOTUP_LOG(0, TAG, "J10 clkbuf flight=%u ret=%ld\n",
+				flightMode, (long)res.a0);
+		return;
+	}
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_FLIGHT_MODE_SET,
 		flightMode, 0, 0, 0, 0, 0, &res);
 
@@ -1173,6 +1214,34 @@ mask_dump:
 	}
 }
 
+/*
+ * genpd_runtime_suspend() can succeed when power_off() was skipped or
+ * rejected. MT6885 must really cycle MD1 before releasing the boot vector.
+ */
+static int j10_md_check_power(struct device *dev, bool on)
+{
+	struct regmap *spm = md_cd_plat_val_ptr.spm_sleep_base;
+	u32 status, control, iso;
+	int ret;
+
+	if (IS_ERR_OR_NULL(spm))
+		return -ENODEV;
+	ret = regmap_read(spm, 0x16c, &status);
+	if (!ret)
+		ret = regmap_read(spm, 0x300, &control);
+	if (!ret)
+		ret = regmap_read(spm, 0x398, &iso);
+	if (ret)
+		return ret;
+	dev_info(dev, "J10 MD1 expect=%u status=%#x control=%#x iso=%#x\n",
+		 on, status, control, iso);
+	if ((status & BIT(0)) != on ||
+	    (control & (BIT(2) | BIT(0))) != (on ? BIT(2) | BIT(0) : 0) ||
+	    (iso & GENMASK(1, 0)) != (on ? 0 : GENMASK(1, 0)))
+		return -EIO;
+	return 0;
+}
+
 static int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 {
 	int ret= 0;
@@ -1234,7 +1303,13 @@ static int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 #if IS_ENABLED(CONFIG_COMMON_CLK_PG_LEGACY_V1) || IS_ENABLED(CONFIG_COMMON_CLK_PG_LEGACY)
 		clk_disable_unprepare(clk_table[0].clk_ref);
 #else
-		ret = pm_runtime_put_sync(&md->plat_dev->dev);
+		if (ap_plat_info == 6885) {
+			ret = pm_runtime_put_sync_suspend(&md->plat_dev->dev);
+			if (ret >= 0)
+				ret = j10_md_check_power(&md->plat_dev->dev, false);
+		} else {
+			ret = pm_runtime_put_sync(&md->plat_dev->dev);
+		}
 #endif
 	}
 	CCCI_BOOTUP_LOG(0, TAG, "[POWER OFF] MD MTCMOS OFF end: ret = %d\n", ret);
@@ -1242,6 +1317,8 @@ static int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)
 
 	/* mtcmos off done, unblock md block io */
 	ccci_ufs_io_operate(0);
+	if (ap_plat_info == 6885 && ret < 0)
+		return ret;
 
 	/* mtcmos off done, then delay 4ms, gen99 spec request */
 	if (md_cd_plat_val_ptr.md_gen == 6299) {
@@ -1339,6 +1416,12 @@ static int md_start_platform(struct ccci_modem *md)
 		return 0;
 	md_cd_io_remap_md_side_register(md);
 	md1_pmic_setting_init(md->plat_dev);
+	if (ap_plat_info == 6885) {
+		int err = j10_md_supplies(&md->plat_dev->dev, false);
+
+		if (err)
+			return err;
+	}
 	cannon_report_md_supplies(&md->plat_dev->dev, "LK");
 
 	if (ap_plat_info == 6989)
@@ -1397,6 +1480,11 @@ static int md_start_platform(struct ccci_modem *md)
 	 */
 	if (!md_cd_plat_val_ptr.load_md_stage) {
 
+		if (ret && of_machine_is_compatible("xiaomi,cezanne")) {
+			pr_err("ccci: J10 BROM check failed (%lu)\n", ret);
+			return -EIO;
+		}
+
 		/* md off in bl33, shouldn't get md status && dump md reg */
 		md_cd_get_md_bootup_status(NULL, 0);
 
@@ -1405,6 +1493,8 @@ static int md_start_platform(struct ccci_modem *md)
 			md_cd_dump_debug_register(md, true);
 		}
 
+		if (ap_plat_info == 6885)
+			return ret ? -EIO : md_cd_power_off(md, 0);
 		md_cd_power_off(md, 0);
 	}
 
@@ -2404,7 +2494,11 @@ static int md_cd_power_on(struct ccci_modem *md)
 	struct arm_smccc_res res;
 
 	/* step 1: PMIC setting,if setting DPSW bypass this step */
-	if (!(md_cd_plat_val_ptr.power_flow_config & (1 << MD_DPSW_SETTING)))
+	if (ap_plat_info == 6885) {
+		ret = j10_md_supplies(&md->plat_dev->dev, true);
+		if (ret)
+			return ret;
+	} else if (!(md_cd_plat_val_ptr.power_flow_config & (1 << MD_DPSW_SETTING)))
 		md1_pmic_setting_on();
 	else
 		md1_dpsw_pmic_setting_on();
@@ -2465,7 +2559,15 @@ static int md_cd_power_on(struct ccci_modem *md)
 #if IS_ENABLED(CONFIG_COMMON_CLK_PG_LEGACY_V1) || IS_ENABLED(CONFIG_COMMON_CLK_PG_LEGACY)
 		ret = clk_prepare_enable(clk_table[0].clk_ref);
 #else
-		ret = pm_runtime_get_sync(&md->plat_dev->dev);
+		if (ap_plat_info == 6885) {
+			ret = pm_runtime_resume_and_get(&md->plat_dev->dev);
+			if (!ret)
+				ret = j10_md_check_power(&md->plat_dev->dev, true);
+			if (ret)
+				return ret;
+		} else {
+			ret = pm_runtime_get_sync(&md->plat_dev->dev);
+		}
 #endif
 	}
 	CCCI_BOOTUP_LOG(0, TAG, "[POWER ON] MD MTCMOS ON end: ret = %d\n", ret);
@@ -2540,6 +2642,10 @@ static int md_cd_let_md_go(struct ccci_modem *md)
 		/* make boot vector take effect */
 		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, MD_POWER_CONFIG,
 			MD_KERNEL_BOOT_UP, 0, 0, 0, 0, 0, &res);
+		if (res.a0 && of_machine_is_compatible("xiaomi,cezanne")) {
+			pr_err("ccci: J10 boot vector failed (%lu)\n", res.a0);
+			return -EIO;
+		}
 		CCCI_BOOTUP_LOG(0, TAG,
 			"[POWER ON]set MD boot slave done: ret=%lu, boot_status_0=%lu, boot_status_1=%lu, boot_slave = %lu\n",
 			res.a0, res.a1, res.a2, res.a3);
@@ -2650,11 +2756,12 @@ static int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 		else
 			hw_info->md_l2sram_size = retval;
 	}
-	/* Cannon keeps the old CCIF ranges in mddriver for the 4.14 binding.
+	/* MT6853 and MT6885 keep old CCIF ranges in mddriver for the 4.14 binding.
 	 * The sequencer path is only used by the 6298 modem.
 	 */
-	if (!of_machine_is_compatible("xiaomi,cannon") ||
-	    !of_property_read_bool(dev_ptr->dev.of_node, "xiaomi,cannon-ack-modem")) {
+	if (!of_machine_is_compatible("xiaomi,cezanne") &&
+	    (!of_machine_is_compatible("xiaomi,cannon") ||
+	     !of_property_read_bool(dev_ptr->dev.of_node, "xiaomi,cannon-ack-modem"))) {
 		hw_info->sequencer_base = of_iomap(dev_ptr->dev.of_node, 1);
 		if (hw_info->sequencer_base == NULL) {
 			hw_info->sequencer_base = ioremap_wc(0x1C803000, 0x1000);
@@ -2707,7 +2814,7 @@ static int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 	hw_info->plat_val = &md_cd_plat_val_ptr;
 	if ((hw_info->plat_ptr == NULL) || (hw_info->plat_val == NULL))
 		return -1;
-	hw_info->plat_val->offset_epof_md1 = 7 * 1024 + 0x234;
+	hw_info->plat_val->offset_epof_md1 = ap_plat_info == 6885 ? 0x2840 : 7 * 1024 + 0x234;
 	for (idx = 0; idx < ARRAY_SIZE(clk_table); idx++) {
 		clk_table[idx].clk_ref = devm_clk_get(&dev_ptr->dev,
 			clk_table[idx].clk_name);
@@ -2841,7 +2948,34 @@ static int md_cd_get_modem_hw_info(struct platform_device *dev_ptr,
 #else
 	pm_runtime_enable(&dev_ptr->dev);
 	dev_pm_syscore_device(&dev_ptr->dev, true);
-	retval = pm_runtime_get_sync(&dev_ptr->dev);
+	if (ap_plat_info == 6885) {
+		struct device_node *pd;
+
+		ret = pm_runtime_resume_and_get(&dev_ptr->dev);
+		if (ret) {
+			pm_runtime_disable(&dev_ptr->dev);
+			return ret;
+		}
+		/* Driverless, single-consumer provider. Release genpd's boot
+		 * hold only after the LK handoff has an active runtime PM user.
+		 */
+		pd = of_parse_phandle(dev_ptr->dev.of_node, "power-domains", 0);
+		if (!of_device_is_compatible(pd, "xiaomi,cezanne-md1-power"))
+			ret = -ENODEV;
+		else
+			ret = j10_md_check_power(&dev_ptr->dev, true);
+		if (!ret)
+			of_genpd_sync_state(pd);
+		of_node_put(pd);
+		if (ret) {
+			pm_runtime_put_noidle(&dev_ptr->dev);
+			pm_runtime_disable(&dev_ptr->dev);
+			return ret;
+		}
+		retval = 0;
+	} else {
+		retval = pm_runtime_get_sync(&dev_ptr->dev);
+	}
 	CCCI_NORMAL_LOG(0, TAG,
 		"[POWER ON] dummy: pm: MD MTCMOS ON %d\n", retval);
 #endif
@@ -2923,6 +3057,12 @@ static int ccci_modem_probe(struct platform_device *plat_dev)
 	int ret;
 	struct md_hw_info *md_hw;
 	unsigned long long time_total = sched_clock();
+
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    (!of_property_read_bool(plat_dev->dev.of_node, "xiaomi,cezanne-ack-modem") ||
+	     !plat_dev->dev.pm_domain))
+		return dev_err_probe(&plat_dev->dev, -ENODEV,
+				     "J10 modem power resources not ready\n");
 
 	if (of_machine_is_compatible("xiaomi,cannon") &&
 	    !of_property_read_bool(plat_dev->dev.of_node, "xiaomi,cannon-ack-modem"))

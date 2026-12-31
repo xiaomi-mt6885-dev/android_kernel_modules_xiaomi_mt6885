@@ -84,6 +84,7 @@ struct ccci_hif_ops {
 	int (*clear)(unsigned char hif_id);
 	void (*set_clk_cg)(unsigned int on);
 	void (*hw_reset)(void);
+	void (*enable_irq)(unsigned char hif_id);
 };
 
 enum RX_COLLECT_RESULT {

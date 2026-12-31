@@ -1254,6 +1254,16 @@ static void drv2_dump_register(int buf_type)
 	ccci_util_mem_dump(buf_type,
 		g_dpmaif_ctrl->pd_sram_base + 0x00, 0x1FF + 4);
 
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		unsigned int cg2, cg3;
+
+		/* infra_ao_base is a syscon regmap, not an MMIO address. */
+		if (!regmap_read(g_dpmaif_ctrl->infra_ao_base, SW_CG_2_STA, &cg2) &&
+		    !regmap_read(g_dpmaif_ctrl->infra_ao_base, SW_CG_3_STA, &cg3))
+			CCCI_BUF_LOG_TAG(0, buf_type, TAG, "SW CG2=%x CG3=%x\n", cg2, cg3);
+		return;
+	}
+
 	CCCI_BUF_LOG_TAG(0, buf_type, TAG,
 		"dump SW CG infra_ao_base register -> (start addr: 0x%llX, len: %d):\n",
 		(unsigned long long)g_dpmaif_ctrl->infra_ao_base + SW_CG_2_STA, 0x0F);

@@ -205,6 +205,7 @@ struct ccci_fsm_monitor {
 struct ccci_fsm_ctl {
 	enum MD_STATE md_state;
 
+	bool j10_power_failed;
 	unsigned int curr_state;
 	unsigned int last_state;
 	struct list_head command_queue;

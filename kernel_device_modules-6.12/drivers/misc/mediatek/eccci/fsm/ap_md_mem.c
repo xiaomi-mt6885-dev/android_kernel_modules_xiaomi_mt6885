@@ -207,13 +207,18 @@ static void init_smem_regions(struct ccci_smem_region *regions, phys_addr_t md_v
 		return;
 	for (i = 0; regions[i].id < SMEM_USER_MAX; i++) {
 
+		if (ccci_get_ap_plat() == 6885 &&
+		    (regions[i].id == SMEM_USER_RAW_CCB_CTRL ||
+		     regions[i].id == SMEM_USER_RAW_AUDIO))
+			regions[i].flag |= SMF_NCLR_FIRST;
 		regions[i].size = mtk_ccci_get_smem_by_id(regions[i].id,
 				&regions[i].base_ap_view_vir,
 				&regions[i].base_ap_view_phy, &md_phy);
 		/* A missing LK entry leaves the output parameters unchanged.
 		 * Never advertise the previous region's address for an empty slot.
 		 */
-		if (!regions[i].size && ccci_get_ap_plat() == 6853) {
+		if (!regions[i].size &&
+		    (ccci_get_ap_plat() == 6853 || ccci_get_ap_plat() == 6885)) {
 			regions[i].base_ap_view_vir = NULL;
 			regions[i].base_ap_view_phy = 0;
 			regions[i].base_md_view_phy = 0;
@@ -799,6 +804,23 @@ void ccci_md_clear_smem(int first_boot)
 	}
 }
 
+static int j10_validate_smem(struct ccci_smem_region *region)
+{
+	if (!region)
+		return -ENODEV;
+	for (; region->id != SMEM_USER_MAX; region++) {
+		/* CONSYS has a size but is never mapped or cleared by CCCI. */
+		if ((region->flag & SMF_NO_REMAP) && (region->flag & SMF_NCLR_FIRST) &&
+		    !(region->flag & SMF_CLR_RESET))
+			continue;
+		if (region->size && IS_ERR_OR_NULL(region->base_ap_view_vir)) {
+			pr_err("ccci: J10 SMEM %u has no mapping\n", region->id);
+			return -EFAULT;
+		}
+	}
+	return 0;
+}
+
 /* maybe we can change it to hook function of MD FSM */
 int smem_md_state_notification(unsigned char state)
 {
@@ -807,6 +829,15 @@ int smem_md_state_notification(unsigned char state)
 
 	switch (state) {
 	case BOOT_WAITING_FOR_HS1:
+		if (of_machine_is_compatible("xiaomi,cezanne")) {
+			if (!modem_sys)
+				return -ENODEV;
+			ret = j10_validate_smem(modem_sys->mem_layout.md_bank4_noncacheable);
+			if (!ret)
+				ret = j10_validate_smem(modem_sys->mem_layout.md_bank4_cacheable);
+			if (ret)
+				return ret;
+		}
 		ccci_md_clear_smem(init);
 		if (init)
 			init = 0;

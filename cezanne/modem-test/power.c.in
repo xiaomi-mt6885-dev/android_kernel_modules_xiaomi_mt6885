@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <errno.h>
+#include <stdbool.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+#define BIT(n) (1UL << (n))
+#define GENMASK(hi, lo) ((BIT(hi + 1) - 1) & ~(BIT(lo) - 1))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
+#define IS_ERR_OR_NULL(p) (!(p))
+#define pr_err(...)
+#define pr_info(...)
+#define dev_info(...)
+struct device {};
+struct generic_pm_domain {
+    unsigned int device_count;
+};
+struct regmap {
+    u32 vals[4096];
+};
+static struct regmap spm_map, infra_map;
+static struct regmap *spm = &spm_map, *infra = &infra_map;
+static struct {
+    struct regmap *spm_sleep_base;
+} md_cd_plat_val_ptr = {&spm_map};
+static unsigned int trace[32], calls, no_ack;
+static int regmap_read(struct regmap *m, u32 reg, u32 *val) {
+    *val = m->vals[reg];
+    return 0;
+}
+#define regmap_read_poll_timeout(m, r, v, c, x, y) (regmap_read(m, r, &v), (c) ? 0 : -ETIMEDOUT)
+static int regmap_write(struct regmap *m, u32 reg, u32 val) {
+    if (m == spm)
+        assert(reg == 0 && val == 0xb160001);
+    trace[calls++] = reg;
+    m->vals[reg] = val;
+    if (reg == no_ack)
+        return 0;
+    switch (reg) {
+    case 0x2a0:
+        assert(val == BIT(7));
+        m->vals[0x228] = val;
+        break;
+    case 0xb84:
+        assert(val == (BIT(10) | BIT(21) | BIT(29)));
+        m->vals[0xb90] = val;
+        break;
+    case 0xbb8:
+        assert(val == (BIT(6) | BIT(7)));
+        m->vals[0xbc4] = val;
+        break;
+    case 0x2a4:
+        m->vals[0x228] &= ~val;
+        break;
+    case 0xb88:
+        m->vals[0xb90] &= ~val;
+        break;
+    case 0xbbc:
+        m->vals[0xbc4] &= ~val;
+        break;
+    }
+    return 0;
+}
+static int regmap_set_bits(struct regmap *m, u32 reg, u32 bits) {
+    trace[calls++] = reg;
+    m->vals[reg] |= bits;
+    if (reg == 0x300 && bits == BIT(2) && no_ack != reg)
+        m->vals[0x16c] |= BIT(0);
+    return 0;
+}
+static int regmap_clear_bits(struct regmap *m, u32 reg, u32 bits) {
+    trace[calls++] = reg;
+    m->vals[reg] &= ~bits;
+    if (reg == 0x300 && bits == BIT(2) && no_ack != reg)
+        m->vals[0x16c] &= ~BIT(0);
+    return 0;
+}
+
+/* DRIVER_CODE */
+
+int main(void) {
+    struct generic_pm_domain pd = {};
+    spm->vals[0x16c] = 0x11;
+    spm->vals[0x300] = 0x15;
+    spm->vals[0x398] = 0x10;
+    assert(md_power_off(&pd) == -EBUSY && calls == 0);
+    pd.device_count = 1;
+    assert(j10_md_check_power(NULL, true) == 0 && j10_md_check_power(NULL, false) == -EIO);
+    assert(md_power_off(&pd) == 0 && j10_md_check_power(NULL, false) == 0);
+    assert(md_power_on(&pd) == 0 && j10_md_check_power(NULL, true) == 0);
+    unsigned int regs[] = {0, 0x2a0, 0xb84, 0xbb8, 0x300, 0x398, 0x398, 0x300,
+                           0, 0x398, 0x398, 0x300, 0x300, 0xb88, 0xbbc, 0x2a4};
+    assert(calls == ARRAY_SIZE(regs));
+    for (int i = 0; i < calls; i++)
+        assert(trace[i] == regs[i]);
+    assert(spm->vals[0x300] == 0x15 && spm->vals[0x398] == 0x10 && spm->vals[0x16c] == 0x11);
+    for (int i = 1; i <= 3; i++) {
+        calls = 0;
+        no_ack = regs[i];
+        assert(md_power_off(&pd) == -ETIMEDOUT && j10_md_check_power(NULL, true) == 0);
+        assert(!infra->vals[0x228] && !infra->vals[0xb90] && !infra->vals[0xbc4]);
+    }
+    calls = 0;
+    no_ack = 0x300;
+    assert(md_power_off(&pd) == -ETIMEDOUT && j10_md_check_power(NULL, false) == -EIO);
+    assert(infra->vals[0x228] && infra->vals[0xb90] && infra->vals[0xbc4]);
+    puts("J10 MD1 mock regmap: LK retention, 16 writes, power state and 4 timeout cases PASS");
+}

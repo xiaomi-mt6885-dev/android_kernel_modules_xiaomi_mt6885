@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef _Bool bool;
+#define true 1
+#define false 0
+#define BIT(n) (1UL << (n))
+#define GENMASK(hi, lo) ((BIT(hi + 1) - 1) & ~(BIT(lo) - 1))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
+#define SZ_1K 1024
+#define SZ_32K (32 * 1024)
+#define SZ_1M (1024 * 1024)
+#define SZ_8M (8 * SZ_1M)
+#define SZ_16M (16 * SZ_1M)
+#define SZ_64M (64 * SZ_1M)
+#define SZ_128M (128 * SZ_1M)
+static int mtk_ccci_find_args_val(const char *key, u8 *dst, u32 size);
+static bool j10_md_reserved(const char *key, u64 addr, u32 size);
+static u32 cannon_security_offset;
+
+/* DRIVER_CODE */
+
+/* J10 LK v3 fixture. Only the two memory tables are needed. */
+static struct nc_smem_update_node nc[] = {
+    {0x0, 0x0, 0x0, 27},
+    {0x100000, 0x100000, 0x8000, 31},
+    {0x1000000, 0x1000000, 0x800000, 10},
+};
+static struct _csmem_item cache[] = {
+    {0x88000000, 0x0, 0x180000, 22},      {0x88180000, 0x180000, 0x700000, 32},
+    {0x88900000, 0x900000, 0x4000000, 1}, {0x8c900000, 0x4900000, 0x0, 28},
+    {0x8c900000, 0x4900000, 0x60000, 24},
+};
+
+static struct _smem_layout smem = {
+    .base_addr = 0x8e000000, .ap_md1_smem_size = 0x1800000, .total_smem_size = 0x1800000};
+static u32 count = ARRAY_SIZE(nc), offset = 0x8000000;
+static int mtk_ccci_find_args_val(const char *key, u8 *dst, u32 size) {
+#define ARG(str, ob)                                                                           \
+    if (!strcmp(key, str) && sizeof(ob) == size) {                                             \
+        memcpy(dst, &ob, size);                                                                \
+        return size;                                                                           \
+    }
+    ARG("smem_layout", smem)
+    ARG("nc_smem_info_ext_num", count)
+    ARG("nc_smem_info_ext", nc)
+    ARG("md1_smem_cahce_offset", offset)
+    ARG("md1_bank4_cache_layout", cache)
+    return -1;
+}
+static bool j10_md_reserved(const char *key, u64 addr, u32 size) {
+    return (!strcmp(key, "ap_md_c_smem") && addr == 0x88000000 && size == 0x4960000) ||
+           (!strcmp(key, "ap_md_nc_smem") && addr == 0x8e000000 && size == 0x1800000);
+}
+int main(void) {
+    assert(!j10_smem_layout());
+    md_nc_smem_size_cal(j10_nc, ARRAY_SIZE(j10_nc));
+    md_c_smem_size_cal(j10_c, ARRAY_SIZE(j10_c));
+    assert(s_md_nc_smem_size == 0x1800000 && s_md_c_smem_size == 0x4960000);
+    assert(j10_nc[3].ap_phy == 0x8e00e800 && j10_nc[14].ap_phy == 0x8e100000);
+    assert(j10_nc[15].ap_phy == 0x8f000000 && j10_c[2].ap_phy == 0x88900000);
+    assert(j10_c[3].inf.md_offset == 0xc900000);
+    for (int i = 1; i < ARRAY_SIZE(j10_nc); i++)
+        assert(j10_nc[i].inf.ap_offset >= j10_nc[i - 1].inf.ap_offset + j10_nc[i - 1].inf.size);
+    for (int i = 1; i < ARRAY_SIZE(j10_c); i++)
+        assert(j10_c[i].inf.ap_offset >= j10_c[i - 1].inf.ap_offset + j10_c[i - 1].inf.size);
+    nc[1].ap_offset++;
+    assert(j10_smem_layout() == -EINVAL);
+    nc[1].ap_offset--;
+    cache[2].md_offset++;
+    assert(j10_smem_layout() == -EINVAL);
+    cache[2].md_offset--;
+    smem.total_smem_size--;
+    assert(j10_smem_layout() == -EINVAL);
+    smem.total_smem_size++;
+    smem.base_addr++;
+    assert(j10_smem_layout() == -EINVAL);
+    puts("J10 SMEM: positive layout, non-overlap, physical/MD offsets, four invalid layouts "
+         "PASS");
+}

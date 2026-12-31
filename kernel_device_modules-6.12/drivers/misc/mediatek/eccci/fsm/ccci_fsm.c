@@ -392,6 +392,7 @@ static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 	enum MD_STATE state)
 {
 	enum MD_STATE old_state;
+	int ret;
 
 	if (unlikely(ctl->md_state != BOOT_WAITING_FOR_HS2 && state == READY)) {
 		CCCI_NORMAL_LOG(0, FSM, "ignore HS2 when md_state=%d\n",
@@ -409,7 +410,9 @@ static inline int fsm_broadcast_state(struct ccci_fsm_ctl *ctl,
 	 * otherwise send message on HS2 may fail
 	 */
 	ccci_port_md_status_notify(state);
-	ccci_hif_state_notification(state);
+	ret = ccci_hif_state_notification(state);
+	if (ret && of_machine_is_compatible("xiaomi,cezanne"))
+		return ret;
 	/* kernel md state receiver */
 	if (old_state != state)
 		broadcast_md_state_kernel(old_state, state);
@@ -1524,8 +1527,9 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	struct ccci_fsm_event *event = NULL;
 	struct ccci_fsm_event  *next = NULL;
 	unsigned long flags;
-	/* MT6853 ATF predates CCIF_CLK_REQUEST. CCIF uses its local clocks. */
-	bool use_ccif_smc = ccci_get_ap_plat() != 6853;
+	/* MT6853 and J10 ATF predate CCIF_CLK_REQUEST. Use local gates. */
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
+	bool use_ccif_smc = !j10 && ccci_get_ap_plat() != 6853;
 	struct arm_smccc_res res;
 
 	/* 1. state sanity check */
@@ -1578,7 +1582,11 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 	spin_unlock_irqrestore(&ctl->event_lock, flags);
 	/* 3. action and poll event queue */
 	ccci_md_pre_start();
-	fsm_broadcast_state(ctl, BOOT_WAITING_FOR_HS1);
+	ret = fsm_broadcast_state(ctl, BOOT_WAITING_FOR_HS1);
+	if (j10 && ret) {
+		pr_err("ccci: J10 HIF initialization failed %d\n", ret);
+		goto j10_start_failed;
+	}
 	/* clear md emi mpu violation */
 #if IS_ENABLED(CONFIG_MTK_EMI)
 	CCCI_NORMAL_LOG(0, FSM, "mtk_clear_md_violation\n");
@@ -1588,6 +1596,8 @@ static void fsm_routine_start(struct ccci_fsm_ctl *ctl,
 #endif
 #endif
 	ret = ccci_md_start();
+	if (j10 && ret)
+		goto j10_start_failed;
 	if (ret)
 		goto fail;
 	ctl->boot_count++;
@@ -1670,6 +1680,20 @@ fail:
 	}
 	return;
 
+j10_start_failed:
+	/* No boot vector was released. Do not run the HS1 timeout MD dump
+	 * or retry a partially initialized IRQ, DMA or power-domain setup.
+	 */
+	ctl->j10_power_failed = true;
+	pr_err("ccci: J10 start failed %d before HS1, reboot required\n", ret);
+	ctl->last_state = ctl->curr_state;
+	ctl->curr_state = CCCI_FSM_GATED;
+	fsm_broadcast_state(ctl, GATED);
+	ccci_md_post_start();
+	fsm_finish_command(ctl, cmd, -1);
+	__pm_relax(ctl->wakelock);
+	return;
+
 fail_ee:
 	/* exit imediately,
 	 * let md_init have chance to start MD logger service
@@ -1746,8 +1770,15 @@ static void fsm_routine_stop(struct ccci_fsm_ctl *ctl,
 			md_wdt_rec.routine_cnt, md_wdt_rec.isr_cnt);
 	}
 	/* 4. hardware stop */
-	ccci_md_stop(cmd->flag & FSM_CMD_FLAG_FLIGHT_MODE ?
+	ret = ccci_md_stop(cmd->flag & FSM_CMD_FLAG_FLIGHT_MODE ?
 		MD_FLIGHT_MODE_ENTER : MD_FLIGHT_MODE_NONE);
+	if (ret && of_machine_is_compatible("xiaomi,cezanne")) {
+		pr_err("ccci: J10 MD1 power-off failed %d, reboot required\n", ret);
+		ctl->j10_power_failed = true;
+		fsm_finish_command(ctl, cmd, -1);
+		__pm_relax(ctl->wakelock);
+		return;
+	}
 	/* 5. clear event queue */
 	spin_lock_irqsave(&ctl->event_lock, flags);
 	list_for_each_entry_safe(event, next, &ctl->event_queue, entry) {
@@ -1784,7 +1815,13 @@ success:
 
 	ctl->last_state = ctl->curr_state;
 	ctl->curr_state = CCCI_FSM_GATED;
-	fsm_broadcast_state(ctl, GATED);
+	ret = fsm_broadcast_state(ctl, GATED);
+	if (ret && of_machine_is_compatible("xiaomi,cezanne")) {
+		pr_err("ccci: J10 HIF stop failed %d, reboot required\n", ret);
+		ctl->j10_power_failed = true;
+		fsm_finish_command(ctl, cmd, -1);
+		return;
+	}
 	fsm_finish_command(ctl, cmd, 1);
 }
 
@@ -1842,6 +1879,10 @@ static int fsm_main_thread(void *data)
 		spin_unlock_irqrestore(&ctl->command_lock, flags);
 
 		CCCI_NORMAL_LOG(0, FSM, "command process\n");
+		if (ctl->j10_power_failed) {
+			fsm_finish_command(ctl, cmd, -1);
+			continue;
+		}
 		cmd_id = cmd->cmd_id;
 		fsm_command_pre(cmd_id);
 

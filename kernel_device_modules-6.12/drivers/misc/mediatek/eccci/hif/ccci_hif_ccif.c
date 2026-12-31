@@ -80,6 +80,8 @@ static struct ccci_clk_node ccif_clk_table[] = {
 	{ NULL, "infra-ccif-md"},
 	{ NULL, "infra-ccif1-ap"},
 	{ NULL, "infra-ccif1-md"},
+	{ NULL, "infra-ccif2-ap"},
+	{ NULL, "infra-ccif2-md"},
 	{ NULL, "infra-ccif4-md"},
 	{ NULL, "infra-ccif5-md"},
 };
@@ -1104,10 +1106,10 @@ static int md_ccif_start_queue(unsigned char hif_id,
 #define PCCIF_ACK (0x14)
 #define PCCIF_CHDATA (0x100)
 #define PCCIF_SRAM_SIZE (512)
-void ccci_reset_ccif_hw(int ccif_id, void __iomem *baseA,
+static int ccci_reset_ccif_hw(int ccif_id, void __iomem *baseA,
 	void __iomem *baseB, struct md_ccif_ctrl *ccif_ctrl)
 {
-	int i;
+	int i, ret;
 	struct ccci_smem_region *region;
 	int reset_bit = -1;
 	u32 reset_mask;
@@ -1141,19 +1143,24 @@ void ccci_reset_ccif_hw(int ccif_id, void __iomem *baseA,
 		}
 
 		if (reset_bit == -1)
-			return;
+			return -EINVAL;
 
 		/*
 		 *this reset bit will clear
 		 *CCIF's busy/wch/irq, but not SRAM
 		 */
 		reset_mask = BIT(reset_bit);
-		/* MT6853 Cannon's legacy MD sequence resets both CCIF channels. */
-		if (of_machine_is_compatible("xiaomi,cannon"))
+		/* MT6853 and MT6885 reset CCIF0 and CCIF1 together. */
+		if (of_machine_is_compatible("xiaomi,cannon") ||
+		    of_machine_is_compatible("xiaomi,cezanne"))
 			reset_mask |= BIT(7);
 
-		regmap_write(ccif_ctrl->plat_val.infra_ao_base, 0x150, reset_mask);
-		regmap_write(ccif_ctrl->plat_val.infra_ao_base, 0x154, reset_mask);
+		ret = regmap_write(ccif_ctrl->plat_val.infra_ao_base, 0x150, reset_mask);
+		if (ret && of_machine_is_compatible("xiaomi,cezanne"))
+			return ret;
+		ret = regmap_write(ccif_ctrl->plat_val.infra_ao_base, 0x154, reset_mask);
+		if (ret && of_machine_is_compatible("xiaomi,cezanne"))
+			return ret;
 	}
 
 	/* clear SRAM */
@@ -1168,7 +1175,7 @@ void ccci_reset_ccif_hw(int ccif_id, void __iomem *baseA,
 	 */
 	region = ccci_md_get_smem_by_user_id(SMEM_USER_RAW_MDSS_DBG);
 	if (region == NULL)
-		return;
+		return -ENODEV;
 	ccif_write32(baseA,
 		PCCIF_CHDATA + PCCIF_SRAM_SIZE - 3 * sizeof(u32),
 		0x7274626E);
@@ -1184,8 +1191,8 @@ void ccci_reset_ccif_hw(int ccif_id, void __iomem *baseA,
 		ccif_read32(baseA, PCCIF_CHDATA + PCCIF_SRAM_SIZE - 3 * sizeof(u32)),
 		ccif_read32(baseA, PCCIF_CHDATA + PCCIF_SRAM_SIZE - 2 * sizeof(u32)),
 		ccif_read32(baseA, PCCIF_CHDATA + PCCIF_SRAM_SIZE - 1 * sizeof(u32)));
+	return 0;
 }
-//EXPORT_SYMBOL(ccci_reset_ccif_hw);
 
 static int ccif_debug(unsigned char hif_id,
 		enum ccci_hif_debug_flg flag, int *para)
@@ -1386,6 +1393,8 @@ static int md_ccif_normal_ring_buf_init(struct md_ccif_ctrl *ccif_ctrl)
 		ccif_ctrl->rxq[i].ccif_ch = D2H_RINGQ0 + i;
 		ccif_ctrl->rxq[i].worker = alloc_workqueue("rx%d_worker",
 				WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI, 1, i);
+		if (!ccif_ctrl->rxq[i].worker && of_machine_is_compatible("xiaomi,cezanne"))
+			return -ENOMEM;
 		INIT_WORK(&ccif_ctrl->rxq[i].qwork, ccif_rx_work);
 		/*tx */
 		ccif_ctrl->txq[i].ringbuf_bak[RB_NORMAL] = ringbuf;
@@ -1400,6 +1409,30 @@ static int md_ccif_normal_ring_buf_init(struct md_ccif_ctrl *ccif_ctrl)
 
 }
 
+
+static int j10_check_ccif_rings(struct md_ccif_ctrl *ctrl)
+{
+	struct ccci_smem_region *normal = ccci_md_get_smem_by_user_id(SMEM_USER_CCISM_MCU);
+	struct ccci_smem_region *exp = ccci_md_get_smem_by_user_id(SMEM_USER_CCISM_MCU_EXP);
+	unsigned int nr = 0, ex = 0;
+	int i;
+
+	if (ctrl->plat_val.md_gen != 6297 || !normal || !exp ||
+	    IS_ERR_OR_NULL(normal->base_ap_view_vir) || IS_ERR_OR_NULL(exp->base_ap_view_vir))
+		return -EINVAL;
+	for (i = 0; i < QUEUE_NUM; i++) {
+		nr += CCCI_RINGBUF_CTL_LEN + rx_queue_buffer_size_up_95[i] +
+			tx_queue_buffer_size_up_95[i];
+		ex += CCCI_RINGBUF_CTL_LEN + rx_exp_buffer_size_up_95[i] +
+			tx_exp_buffer_size_up_95[i];
+	}
+	if (nr > normal->size || ex > exp->size) {
+		pr_err("ccci: J10 CCIF rings need %u/%u, have %u/%u\n",
+		       nr, ex, normal->size, exp->size);
+		return -ENOSPC;
+	}
+	return 0;
+}
 
 static int md_ccif_ring_buf_init(unsigned char hif_id)
 {
@@ -1419,15 +1452,20 @@ static int md_ccif_ring_buf_init(unsigned char hif_id)
 static int ccif_late_init(unsigned char hif_id)
 {
 	struct md_ccif_ctrl *ccif_ctrl = ccci_ccif_ctrl;
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	int ret = 0;
 
 	CCCI_NORMAL_LOG(0, TAG, "%s\n", __func__);
 
-	/* IRQ is enabled after requested, so call enable_irq after
-	 * request_irq will get a unbalance warning
-	 */
+	if (j10) {
+		if (ccif_ctrl->ccif_state != HIFCCIF_STATE_MIN)
+			return 0;
+		ret = j10_check_ccif_rings(ccif_ctrl);
+		if (ret)
+			return ret;
+	}
 	ret = request_irq(ccif_ctrl->ap_ccif_irq1_id, md_ccif_isr1,
-			IRQF_TRIGGER_NONE, "CCIF_AP_DATA1", ccif_ctrl);
+			j10 ? IRQF_NO_AUTOEN : IRQF_TRIGGER_NONE, "CCIF_AP_DATA1", ccif_ctrl);
 	if (ret) {
 		CCCI_ERROR_LOG(0, TAG,
 			"request CCIF_AP_DATA IRQ1(%d) error %d\n",
@@ -1440,33 +1478,66 @@ static int ccif_late_init(unsigned char hif_id)
 			"irq_set_irq_wake ccif ap_ccif_irq1_id(%d) error %d\n",
 			ccif_ctrl->ap_ccif_irq1_id, ret);
 
-	md_ccif_ring_buf_init(CCIF_HIF_ID);
+	ret = md_ccif_ring_buf_init(CCIF_HIF_ID);
+	if (j10) {
+		if (ret) {
+			int i;
+
+			for (i = 0; i < QUEUE_NUM; i++) {
+				if (ccif_ctrl->rxq[i].worker) {
+					destroy_workqueue(ccif_ctrl->rxq[i].worker);
+					ccif_ctrl->rxq[i].worker = NULL;
+				}
+			}
+			irq_set_irq_wake(ccif_ctrl->ap_ccif_irq1_id, 0);
+			free_irq(ccif_ctrl->ap_ccif_irq1_id, ccif_ctrl);
+			return ret;
+		}
+		ccif_ctrl->ccif_state = HIFCCIF_STATE_PWROFF;
+	}
 
 	return 0;
 }
 
-static void ccif_set_clk_on(unsigned char hif_id)
+static int ccif_set_clk_on(unsigned char hif_id)
 {
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	int idx, ret = 0;
 	unsigned long flags;
 
 	CCCI_NORMAL_LOG(0, TAG, "%s at the begin\n", __func__);
 
 	for (idx = 0; idx < ARRAY_SIZE(ccif_clk_table); idx++) {
-		if (ccif_clk_table[idx].clk_ref == NULL)
+		if (!ccif_clk_table[idx].clk_ref) {
+			if (j10) {
+				ret = -ENODEV;
+				goto unwind;
+			}
 			continue;
+		}
 
 		ret = clk_prepare_enable(ccif_clk_table[idx].clk_ref);
 		if (ret)
 			CCCI_ERROR_LOG(0, TAG,
 				"%s,ret=%d\n",
 				__func__, ret);
+		if (j10 && ret)
+			goto unwind;
+		if (j10 && idx + 1 != ARRAY_SIZE(ccif_clk_table))
+			continue;
 		spin_lock_irqsave(&devapc_flag_lock, flags);
 		devapc_check_flag = 1;
 		spin_unlock_irqrestore(&devapc_flag_lock, flags);
 	}
 
 	CCCI_NORMAL_LOG(0, TAG, "%s at the end...\n", __func__);
+	return 0;
+
+unwind:
+	pr_err("ccci: J10 %s enable failed %d\n", ccif_clk_table[idx].clk_name, ret);
+	while (idx > 0)
+		clk_disable_unprepare(ccif_clk_table[--idx].clk_ref);
+	return ret;
 }
 
 /*
@@ -1574,22 +1645,38 @@ static void md_ccif_sram_reset(unsigned char hif_id)
 	ccci_reset_seq_num(&ccif_ctrl->traffic_info);
 }
 
+static void ccif_enable_irqs(unsigned char hif_id)
+{
+	struct md_ccif_ctrl *ctrl = ccci_ccif_ctrl;
+
+	if (atomic_cmpxchg(&ctrl->ccif_irq_enabled, 0, 1) == 0)
+		enable_irq(ctrl->ap_ccif_irq0_id);
+	ccif_enable_irq1(hif_id);
+}
+
 static int ccif_start(unsigned char hif_id)
 {
+	int ret;
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	unsigned long flags;
 	struct md_ccif_ctrl *ccif_ctrl = ccci_ccif_ctrl;
 
 	if (ccif_ctrl->ccif_state == HIFCCIF_STATE_PWRON)
 		return 0;
-	if (ccif_ctrl->ccif_state == HIFCCIF_STATE_MIN)
-		ccif_late_init(hif_id);
+	if (ccif_ctrl->ccif_state == HIFCCIF_STATE_MIN) {
+		ret = ccif_late_init(hif_id);
+		if (j10 && ret)
+			return ret;
+	}
 	if (hif_id != CCIF_HIF_ID)
 		CCCI_NORMAL_LOG(0, TAG, "%s but %d\n",
 			__func__, hif_id);
 
-	if (!ccif_ctrl->ccif_clk_free_run)
-		ccif_set_clk_on(hif_id);
-	else {
+	if (!ccif_ctrl->ccif_clk_free_run) {
+		ret = ccif_set_clk_on(hif_id);
+		if (ret)
+			return ret;
+	} else {
 		spin_lock_irqsave(&devapc_flag_lock, flags);
 		devapc_check_flag = 1;
 		spin_unlock_irqrestore(&devapc_flag_lock, flags);
@@ -1602,9 +1689,16 @@ static int ccif_start(unsigned char hif_id)
 	md_ccif_reset_queue(CCIF_HIF_ID, 1);
 
 	/* clear all ccif irq before enable it.*/
-	ccci_reset_ccif_hw(AP_MD1_CCIF, ccif_ctrl->ccif_ap_base,
+	ret = ccci_reset_ccif_hw(AP_MD1_CCIF, ccif_ctrl->ccif_ap_base,
 		ccif_ctrl->ccif_md_base, ccif_ctrl);
-	ccif_enable_irq1(CCIF_HIF_ID);
+	if (ret && j10) {
+		pr_err("ccci: J10 CCIF reset failed %d\n", ret);
+		if (!ccif_ctrl->ccif_clk_free_run)
+			ccif_set_clk_off(hif_id);
+		return ret;
+	}
+	if (!j10)
+		ccif_enable_irq1(CCIF_HIF_ID);
 	ccif_ctrl->ccif_state = HIFCCIF_STATE_PWRON;
 	CCCI_NORMAL_LOG(0, TAG, "%s\n", __func__);
 	return 0;
@@ -1613,15 +1707,22 @@ static int ccif_start(unsigned char hif_id)
 static int ccif_stop(unsigned char hif_id)
 {
 	struct md_ccif_ctrl *ccif_ctrl = ccci_ccif_ctrl;
+	int ret;
 
 	if (ccif_ctrl->ccif_state == HIFCCIF_STATE_PWROFF
 		|| ccif_ctrl->ccif_state == HIFCCIF_STATE_MIN)
 		return 0;
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		if (atomic_cmpxchg(&ccif_ctrl->ccif_irq_enabled, 1, 0) == 1)
+			disable_irq(ccif_ctrl->ap_ccif_irq0_id);
+		ccif_disable_irq1(hif_id);
+		synchronize_irq(ccif_ctrl->ap_ccif_irq1_id);
+	}
 	/* ACK CCIF for MD. while entering flight mode,
 	 * we may send something after MD slept
 	 */
 	ccif_ctrl->ccif_state = HIFCCIF_STATE_PWROFF;
-	ccci_reset_ccif_hw(AP_MD1_CCIF,
+	ret = ccci_reset_ccif_hw(AP_MD1_CCIF,
 		ccif_ctrl->ccif_ap_base, ccif_ctrl->ccif_md_base, ccif_ctrl);
 
 	/* disable ccif clk */
@@ -1629,7 +1730,7 @@ static int ccif_stop(unsigned char hif_id)
 		ccif_set_clk_off(hif_id);
 
 	CCCI_NORMAL_LOG(0, TAG, "%s\n", __func__);
-	return 0;
+	return of_machine_is_compatible("xiaomi,cezanne") ? ret : 0;
 }
 
 static struct ccci_hif_ops ccci_hif_ccif_ops = {
@@ -1640,6 +1741,8 @@ static struct ccci_hif_ops ccci_hif_ccif_ops = {
 	.start_queue = &md_ccif_start_queue,
 	.dump_status = &md_ccif_op_dump_status,
 
+	.late_init = &ccif_late_init,
+	.enable_irq = &ccif_enable_irqs,
 	.start = &ccif_start,
 	.stop = &ccif_stop,
 	.debug = &ccif_debug,
@@ -1648,20 +1751,26 @@ static struct ccci_hif_ops ccci_hif_ccif_ops = {
 	.stop_for_ee = &ccif_disable_irq1,
 };
 
-static void ccif_clk_init(struct device *dev)
+static int ccif_clk_init(struct device *dev)
 {
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	unsigned int idx;
 
 	for (idx = 0; idx < ARRAY_SIZE(ccif_clk_table); idx++) {
+		if (!j10 && !strncmp(ccif_clk_table[idx].clk_name, "infra-ccif2-", 12))
+			continue;
 		ccif_clk_table[idx].clk_ref = devm_clk_get(dev,
 			ccif_clk_table[idx].clk_name);
 		if (IS_ERR(ccif_clk_table[idx].clk_ref)) {
 			CCCI_ERROR_LOG(-1, TAG,
 				 "ccif get %s failed\n",
 					ccif_clk_table[idx].clk_name);
+			if (j10)
+				return PTR_ERR(ccif_clk_table[idx].clk_ref);
 			ccif_clk_table[idx].clk_ref = NULL;
 		}
 	}
+	return 0;
 }
 
 static inline void md_ccif_queue_struct_init(struct md_ccif_queue *queue,
@@ -1714,12 +1823,6 @@ static int ccif_hif_hw_init(struct device *dev, struct md_ccif_ctrl *ccif_ctrl)
 	}
 	ccif_ctrl->ccif_ap_base = of_iomap(node, 0);
 	ccif_ctrl->ccif_md_base = of_iomap(node, 1);
-	ccif_ctrl->ccif_hw_reset_addr = of_iomap(node, 2);
-	if (!ccif_ctrl->ccif_hw_reset_addr) {
-		CCCI_NORMAL_LOG(-1, TAG,
-			"[%s] waring ccif_hw_reset_addr fail\n", __func__);
-	}
-
 	if (!ccif_ctrl->ccif_ap_base || !ccif_ctrl->ccif_md_base) {
 		CCCI_ERROR_LOG(-1, TAG,
 			"ap_ccif_base=NULL or ccif_md_base NULL\n");
@@ -1751,9 +1854,11 @@ static int ccif_hif_hw_init(struct device *dev, struct md_ccif_ctrl *ccif_ctrl)
 	if (ret < 0)
 		ccif_ctrl->ccif_clk_free_run = 0;
 
-	if (!ccif_ctrl->ccif_clk_free_run)
-		ccif_clk_init(dev);
-	else {
+	if (!ccif_ctrl->ccif_clk_free_run) {
+		ret = ccif_clk_init(dev);
+		if (ret)
+			return ret;
+	} else {
 		devapc_check_flag = 1;
 		CCCI_NORMAL_LOG(0, TAG, "No need control ccif clk\n");
 	}
@@ -1763,6 +1868,7 @@ static int ccif_hif_hw_init(struct device *dev, struct md_ccif_ctrl *ccif_ctrl)
 	dev->platform_data = ccif_ctrl;
 
 	ret = request_irq(ccif_ctrl->ap_ccif_irq0_id, md_ccif_isr0,
+			of_machine_is_compatible("xiaomi,cezanne") ? IRQF_NO_AUTOEN :
 			IRQF_TRIGGER_NONE, "CCIF_AP_DATA0", ccif_ctrl);
 	if (ret) {
 		CCCI_ERROR_LOG(0, TAG,
@@ -1806,6 +1912,9 @@ static int ccif_hif_hw_init(struct device *dev, struct md_ccif_ctrl *ccif_ctrl)
 			return -8;
 		}
 	} else if (ccif_ctrl->ccif_hw_reset_ver == 2) {
+		ccif_ctrl->ccif_hw_reset_addr = of_iomap(node, 2);
+		if (!ccif_ctrl->ccif_hw_reset_addr)
+			return dev_err_probe(dev, -ENODEV, "missing CCIF v2 reset registers\n");
 		ret = of_property_read_u32(node, "mediatek,ccif-hw-reset-bit",
 			&ccif_ctrl->ccif_hw_reset_bit);
 		if (ret < 0) {
@@ -1875,8 +1984,8 @@ int ccci_ccif_hif_init(struct platform_device *pdev, unsigned char hif_id)
 	ccif_ctrl->hif_id = hif_id;
 
 	ccif_ctrl->wakeup_ch = 0;
-	atomic_set(&ccif_ctrl->ccif_irq_enabled, 1);
-	atomic_set(&ccif_ctrl->ccif_irq1_enabled, 1);
+	atomic_set(&ccif_ctrl->ccif_irq_enabled, !of_machine_is_compatible("xiaomi,cezanne"));
+	atomic_set(&ccif_ctrl->ccif_irq1_enabled, !of_machine_is_compatible("xiaomi,cezanne"));
 	ccci_reset_seq_num(&ccif_ctrl->traffic_info);
 
 	/*init queue */
@@ -1905,6 +2014,11 @@ int ccci_ccif_hif_init(struct platform_device *pdev, unsigned char hif_id)
 int ccci_hif_ccif_probe(struct platform_device *pdev)
 {
 	int ret;
+
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    !of_property_read_bool(pdev->dev.of_node, "xiaomi,cezanne-ack-modem"))
+		return dev_err_probe(&pdev->dev, -ENODEV,
+				     "J10 CCIF resources not ready\n");
 
 	ret = ccci_ccif_hif_init(pdev, CCIF_HIF_ID);
 	if (ret < 0) {

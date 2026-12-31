@@ -123,6 +123,8 @@ int mtk_ccci_add_new_args(const char key[], unsigned char val[],
 		pr_info("ccci: %s(line:%d): Key size is too big\n", __func__, __LINE__);
 		return -1;
 	}
+	if (s_args_num >= ARRAY_SIZE(s_args_tbl))
+		return -ENOSPC;
 	if (!val) {
 		pr_info("ccci: %s(line:%d): Val is NULL\n", __func__, __LINE__);
 		return -1;
@@ -209,6 +211,10 @@ int mtk_ccci_args_key_val_init(void)
 
 	// From dts: AP Platform
 	ret = of_property_read_u32(node, "mediatek,ap-plat-info", &dt_value);
+	if (ret < 0 && of_machine_is_compatible("xiaomi,cezanne")) {
+		dt_value = 6885;
+		ret = 0;
+	}
 	if (ret < 0)
 		CCCI_UTIL_INF_MSG("Attr: [mediatek,ap-plat-info] not support\n");
 	else
@@ -218,12 +224,17 @@ int mtk_ccci_args_key_val_init(void)
 	// From dts: MD Generation
 	dt_value = 0;
 	ret = of_property_read_u32(node, "mediatek,md-generation", &dt_value);
+	if (ret < 0 && of_machine_is_compatible("xiaomi,cezanne")) {
+		dt_value = 6297;
+		ret = 0;
+	}
 	if (ret < 0)
 		CCCI_UTIL_INF_MSG("Attr: [mediatek,md-generation] not support\n");
 	else
 		mtk_ccci_add_new_args("md_generation", (unsigned char *)&dt_value,
 					(unsigned int)sizeof(unsigned int), FROM_KERNEL);
 
+	of_node_put(node);
 	return 0;
 }
 

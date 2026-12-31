@@ -667,6 +667,8 @@ static int dpmaif_init_clk(struct device *dev, struct dpmaif_clk_node *clk)
 				 "[%s] dpmaif hasn't get %s\n",
 				 __func__, clk->clk_name);
 
+			if (of_machine_is_compatible("xiaomi,cezanne"))
+				return PTR_ERR(clk->clk_ref);
 			clk->clk_ref = NULL;
 		}
 		clk += 1;
@@ -677,14 +679,16 @@ static int dpmaif_init_clk(struct device *dev, struct dpmaif_clk_node *clk)
 
 static unsigned int clk_on_cnt, clk_off_cnt;
 
-static void dpmaif_set_clk(unsigned int on, struct dpmaif_clk_node *clk)
+static int dpmaif_set_clk(unsigned int on, struct dpmaif_clk_node *clk)
 {
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
+	struct dpmaif_clk_node *first = clk;
 	int ret;
 
 	if (!clk) {
 		CCCI_ERROR_LOG(0, TAG,
 			"[%s] error: clk is NULL.\n", __func__);
-		return;
+		return j10 ? -ENODEV : 0;
 	}
 
 	while (clk->clk_name) {
@@ -692,7 +696,10 @@ static void dpmaif_set_clk(unsigned int on, struct dpmaif_clk_node *clk)
 			CCCI_ERROR_LOG(0, TAG,
 				"[%s] error: clock: %s is NULL.\n",
 				__func__, clk->clk_name);
-
+			if (j10 && on) {
+				ret = -ENODEV;
+				goto unwind;
+			}
 			clk += 1;
 			continue;
 		}
@@ -703,6 +710,8 @@ static void dpmaif_set_clk(unsigned int on, struct dpmaif_clk_node *clk)
 				CCCI_ERROR_LOG(0, TAG,
 					"[%s] error: prepare %s fail. %d\n",
 					__func__, clk->clk_name, ret);
+			if (j10 && ret)
+				goto unwind;
 			clk_on_cnt++;
 		} else {
 			clk_disable_unprepare(clk->clk_ref);
@@ -715,6 +724,15 @@ static void dpmaif_set_clk(unsigned int on, struct dpmaif_clk_node *clk)
 			dpmaif_read32(g_dpmaif_ctrl->infra_ao_mem_base, 0x0D20));
 		udelay(500);
 	}
+	return 0;
+
+unwind:
+	pr_err("ccci: J10 %s enable failed %d\n", clk->clk_name, ret);
+	while (clk != first) {
+		clk_disable_unprepare((--clk)->clk_ref);
+		clk_off_cnt++;
+	}
+	return ret;
 }
 
 static void dpmaif_dump_txq_data(int qno)
@@ -1542,6 +1560,8 @@ static int dpmaif_rxq_irq_init(struct dpmaif_rx_queue *rxq)
 	scnprintf(rxq->irq_name, sizeof(rxq->irq_name), "DPMAIF_AP_RX%d", rxq->index);
 
 	/* request IRQ */
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		rxq->irq_flags |= IRQF_NO_AUTOEN;
 	ret = request_irq(rxq->irq_id, rxq->rxq_isr, rxq->irq_flags, rxq->irq_name, rxq);
 	if (ret) {
 		CCCI_ERROR_LOG(0, TAG,
@@ -1556,8 +1576,7 @@ static int dpmaif_rxq_irq_init(struct dpmaif_rx_queue *rxq)
 			"[%s] error: irq_set_irq_wake(%d) fail -> %d\n",
 			__func__, rxq->irq_id, ret);
 
-	atomic_set(&rxq->irq_enabled, 1);
-
+	atomic_set(&rxq->irq_enabled, !(rxq->irq_flags & IRQF_NO_AUTOEN));
 	dpmaif_disable_rxq_irq(rxq);
 
 	return 0;
@@ -1681,8 +1700,9 @@ static int dpmaif_txq_sw_init(struct dpmaif_tx_queue *txq)
 
 	init_waitqueue_head(&txq->txq_done_wait);
 	atomic_set(&txq->txq_done, 0);
-	hrtimer_setup(&txq->txq_done_timer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	txq->txq_done_timer.function = txq_done_timer_action;
+	hrtimer_setup(&txq->txq_done_timer,
+		      txq_done_timer_action, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	txq->txq_done_thread = NULL;
 
 	spin_lock_init(&txq->txq_lock);
@@ -1727,9 +1747,9 @@ static int dpmaif_wakeup_source_init(void)
 
 	reg_val |= DPMAIF_IP_BUSY_MASK;
 	reg_val &= ~(1 << 13); /* MD to AP wakeup event */
-	regmap_write(g_dpmaif_ctrl->infra_ao_base, INFRA_DPMAIF_CTRL_REG, reg_val);
+	ret = regmap_write(g_dpmaif_ctrl->infra_ao_base, INFRA_DPMAIF_CTRL_REG, reg_val);
 
-	return 0;
+	return of_machine_is_compatible("xiaomi,cezanne") ? ret : 0;
 }
 
 static int dpmaif_late_init(void)
@@ -2611,7 +2631,9 @@ static int dpmaif_start(unsigned char hif_id)
 			return ret;
 	}
 
-	dpmaif_set_clk(1, g_dpmaif_ctrl->clk_tbs);
+	ret = dpmaif_set_clk(1, g_dpmaif_ctrl->clk_tbs);
+	if (ret)
+		return ret;
 
 	ret = ops.drv_start();
 	if (ret)
@@ -3503,6 +3525,11 @@ DPMAIF_INIT_FAIL:
 static int dpmaif_probe(struct platform_device *pdev)
 {
 	unsigned long long time_total = sched_clock();
+
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    !of_property_read_bool(pdev->dev.of_node, "xiaomi,cezanne-ack-modem"))
+		return dev_err_probe(&pdev->dev, -ENODEV,
+				     "J10 DPMAIF resources not ready\n");
 
 	if (of_machine_is_compatible("xiaomi,cannon") &&
 	    !of_property_read_bool(pdev->dev.of_node, "xiaomi,cannon-ack-modem"))

@@ -125,6 +125,10 @@ static inline int md_sys1_sw_init(struct ccci_modem *md)
 	CCCI_BOOTUP_LOG(0, TAG,
 		"%s, MD_WDT IRQ(%d)\n", __func__, md->md_wdt_irq_id);
 
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		md->md_wdt_irq_flags |= IRQF_NO_AUTOEN;
+		atomic_set(&md->wdt_enabled, 0);
+	}
 	ret = request_irq(md->md_wdt_irq_id, md_cd_wdt_isr,
 			md->md_wdt_irq_flags, "MD_WDT", md);
 	if (ret) {
@@ -155,8 +159,26 @@ static int md_cd_start(struct ccci_modem *md)
 {
 	int ret = 0;
 
-	if (md->per_md_data.config.setting & MD_SETTING_FIRST_BOOT) {
-		md_sys1_sw_init(md);
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
+	bool first = md->per_md_data.config.setting & MD_SETTING_FIRST_BOOT;
+
+	if (first) {
+		ret = md_sys1_sw_init(md);
+		if (j10 && ret)
+			goto out;
+	}
+	if (j10) {
+		/* LK leaves MD1 running. Prepare host memory before taking it down. */
+		ret = smem_md_state_notification(BOOT_WAITING_FOR_HS1);
+		if (ret)
+			goto out;
+		if (first) {
+			ret = ccci_hif_late_init(BIT(CCIF_HIF_ID));
+			if (ret)
+				goto out;
+		}
+	}
+	if (first) {
 		if (md->hw_info->plat_ptr->start_platform) {
 			ret = md->hw_info->plat_ptr->start_platform(md);
 			if (ret) {
@@ -181,6 +203,13 @@ static int md_cd_start(struct ccci_modem *md)
 	} else
 		CCCI_BOOTUP_LOG(0, TAG, "partition read success\n");
 
+	if (j10) {
+		ret = ccci_hif_start(CCIF_HIF_ID);
+		if (ret)
+			goto out;
+		pr_info("ccci: J10 CCIF ready before MD1 power-on\n");
+	}
+
 	/* 4. power on modem, do NOT touch MD register before this */
 	if (md->hw_info->plat_ptr->power_on) {
 		ret = md->hw_info->plat_ptr->power_on(md);
@@ -196,9 +225,19 @@ static int md_cd_start(struct ccci_modem *md)
 	md->per_md_data.md_dbg_dump_flag = MD_DBG_DUMP_AP_REG;
 
 	/* 7. let modem go */
-	if (md->hw_info->plat_ptr->let_md_go)
-		md->hw_info->plat_ptr->let_md_go(md);
+	if (md->hw_info->plat_ptr->let_md_go) {
+		int err = md->hw_info->plat_ptr->let_md_go(md);
+
+		if (j10 && err) {
+			ret = err;
+			goto out;
+		}
+	}
 	wdt_enable_irq(md);
+	if (j10) {
+		ccci_hif_enable_irq(CCIF_HIF_ID);
+		pr_info("ccci: J10 boot vector released, WDT and CCIF IRQs enabled\n");
+	}
 
 	md->per_md_data.is_in_ee_dump = 0;
 	md->is_force_asserted = 0;
@@ -360,7 +399,7 @@ static int md_cd_stop(struct ccci_modem *md, unsigned int stop_type)
 			stop_type == MD_FLIGHT_MODE_ENTER ? 100 : 0);
 	CCCI_NORMAL_LOG(0, TAG, "modem is power off done, %d\n", ret);
 
-	return 0;
+	return of_machine_is_compatible("xiaomi,cezanne") ? ret : 0;
 }
 
 static void dump_runtime_data_v2(struct ccci_modem *md,

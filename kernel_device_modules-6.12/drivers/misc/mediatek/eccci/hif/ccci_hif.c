@@ -4,6 +4,7 @@
  */
 
 #include <linux/types.h>
+#include <linux/of.h>
 #include <linux/ktime.h>
 #include <linux/sched/clock.h>
 
@@ -68,6 +69,13 @@ int ccci_hif_late_init(unsigned int hif_flag)
 	int ret = 0;
 
 	CCCI_INIT_LOG(-1, TAG, "ccci_hif_init flag = 0x%x\n", hif_flag);
+
+	if ((hif_flag & BIT(CCIF_HIF_ID)) && of_machine_is_compatible("xiaomi,cezanne")) {
+		if (!ccci_hif[CCIF_HIF_ID] || !ccci_hif_op[CCIF_HIF_ID] ||
+		    !ccci_hif_op[CCIF_HIF_ID]->late_init)
+			return -ENODEV;
+		ret = ccci_hif_op[CCIF_HIF_ID]->late_init(CCIF_HIF_ID);
+	}
 
 	if (hif_flag & (1 << CLDMA_HIF_ID)) {
 		if (ccci_hif[CLDMA_HIF_ID] &&
@@ -361,6 +369,12 @@ int ccci_hif_stop(unsigned char hif_id)
 	return ret;
 }
 
+void ccci_hif_enable_irq(unsigned char hif_id)
+{
+	if (ccci_hif[hif_id] && ccci_hif_op[hif_id]->enable_irq)
+		ccci_hif_op[hif_id]->enable_irq(hif_id);
+}
+
 int ccci_hif_start(unsigned char hif_id)
 {
 	int ret = 0;
@@ -445,6 +459,20 @@ int ccci_hif_state_notification(unsigned char state)
 
 	switch (state) {
 	case BOOT_WAITING_FOR_HS1:
+		/* On J10 only DPMAIF starts here. The LK modem still owns CCIF. */
+		if (of_machine_is_compatible("xiaomi,cezanne")) {
+			if (!ccci_hif[CCIF_HIF_ID] || !ccci_hif_op[CCIF_HIF_ID] ||
+			    !ccci_hif_op[CCIF_HIF_ID]->start ||
+			    !ccci_hif_op[CCIF_HIF_ID]->late_init ||
+			    !ccci_hif_op[CCIF_HIF_ID]->enable_irq ||
+			    !ccci_hif[DPMAIF_HIF_ID] || !ccci_hif_op[DPMAIF_HIF_ID] ||
+			    !ccci_hif_op[DPMAIF_HIF_ID]->start)
+				return -ENODEV;
+			ret = ccci_hif_start(DPMAIF_HIF_ID);
+			if (ret)
+				return ret;
+			break;
+		}
 		ccci_hif_start(CCIF_HIF_ID);
 		ccci_hif_start(DPMAIF_HIF_ID);
 
@@ -469,12 +497,14 @@ int ccci_hif_state_notification(unsigned char state)
 		}
 		break;
 	case GATED:
-		if (ccci_hif[CCIF_HIF_ID] && ccci_hif_op[CCIF_HIF_ID]->stop)
+		if (ccci_hif[CCIF_HIF_ID] && ccci_hif_op[CCIF_HIF_ID] &&
+		    ccci_hif_op[CCIF_HIF_ID]->stop)
 			ret |= ccci_hif_op[CCIF_HIF_ID]->stop(CCIF_HIF_ID);
 		/* later than ccmni */
-		if (ccci_hif[DPMAIF_HIF_ID] &&
+		if (ccci_hif[DPMAIF_HIF_ID] && ccci_hif_op[DPMAIF_HIF_ID] &&
 			ccci_hif_op[DPMAIF_HIF_ID]->stop) {
-			ccci_hif_dump_status(1 << DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
+			if (!of_machine_is_compatible("xiaomi,cezanne"))
+				ccci_hif_dump_status(1 << DPMAIF_HIF_ID, DUMP_FLAG_REG, NULL, -1);
 			ret |= ccci_hif_op[DPMAIF_HIF_ID]->stop(DPMAIF_HIF_ID);
 		}
 		if (ccci_hif[CLDMA_HIF_ID] &&

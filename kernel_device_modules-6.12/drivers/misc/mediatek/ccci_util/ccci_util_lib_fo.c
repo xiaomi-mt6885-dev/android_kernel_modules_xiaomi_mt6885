@@ -38,6 +38,7 @@
 #include "ccci_util_log.h"
 #include "ccci_util_lib_main.h"
 #include "ccci_util_md_mem.h"
+#include "ccci_util_j10.h"
 #include "ccci_util_lib_reserved_mem.h"
 
 /*************************************************************************
@@ -157,9 +158,20 @@ int lk_tag_inf_parsing_to_args_table(void)
 
 	curr = (char *)s_g_lk_inf_base;
 	for (i = 0; i < s_g_tag_cnt; i++) {
+		if (of_machine_is_compatible("xiaomi,cezanne") &&
+		    next_tag_offset > s_g_tag_inf_size - sizeof(tag.v2))
+			return -EINVAL;
 		memcpy_fromio(&tag, curr, sizeof(union u_tag));
 		if (s_g_lk_info_tag_version >= CCCI_LK_INFO_VER_V2) {
-			scnprintf(tag_name, 64, "%s", tag.v2.tag_name);
+			if (of_machine_is_compatible("xiaomi,cezanne") &&
+			    (!memchr(tag.v2.tag_name, 0, sizeof(tag.v2.tag_name)) ||
+			     tag.v2.data_offset > s_g_tag_inf_size ||
+			     tag.v2.data_size > s_g_tag_inf_size - tag.v2.data_offset ||
+			     (i + 1 < s_g_tag_cnt &&
+			      tag.v2.next_tag_offset < next_tag_offset + sizeof(tag.v2))))
+				return -EINVAL;
+			scnprintf(tag_name, 64, "%.*s", (int)sizeof(tag.v2.tag_name),
+				  tag.v2.tag_name);
 			data_offset = tag.v2.data_offset;
 			data_size = tag.v2.data_size;
 			next_tag_offset = tag.v2.next_tag_offset;
@@ -172,7 +184,9 @@ int lk_tag_inf_parsing_to_args_table(void)
 
 		tmp_buf = (unsigned char *)(s_g_lk_inf_base + data_offset);
 
-		mtk_ccci_add_new_args((const char *)tag_name, tmp_buf, data_size, FROM_LK_TAG);
+		if (mtk_ccci_add_new_args(tag_name, tmp_buf, data_size, FROM_LK_TAG) < 0 &&
+		    of_machine_is_compatible("xiaomi,cezanne"))
+			return -EINVAL;
 
 		curr = (char *)(s_g_lk_inf_base + next_tag_offset);
 	}
@@ -507,8 +521,8 @@ static void share_memory_info_parsing(void)
 }
 }
 
-/* The Cannon LK writes the legacy 24-byte modem info entries. */
-struct cannon_lk_modem_info {
+/* MT6853 and MT6885 LK write the legacy 24-byte modem info entries. */
+struct legacy_lk_modem_info {
 	u64 base_addr;
 	u32 size;
 	u8 md_id;
@@ -518,10 +532,10 @@ struct cannon_lk_modem_info {
 	u32 reserved[2];
 };
 
-static int cannon_read_lk_modem_info(struct _modem_info *info, int count)
+static int legacy_read_lk_modem_info(struct _modem_info *info, int count)
 {
-	struct cannon_lk_modem_info entries[4];
-	const struct cannon_lk_modem_info *md1 = NULL;
+	struct legacy_lk_modem_info entries[4];
+	const struct legacy_lk_modem_info *md1 = NULL;
 	int i, size;
 
 	if (count <= 0 || count > ARRAY_SIZE(entries))
@@ -548,7 +562,7 @@ static int cannon_read_lk_modem_info(struct _modem_info *info, int count)
 	info->md_type = md1->md_type;
 	info->ver = md1->version;
 
-	CCCI_UTIL_INF_MSG("Cannon legacy LK modem image type=%u\n", info->md_type);
+	CCCI_UTIL_INF_MSG("Legacy LK modem image type=%u\n", info->md_type);
 	return 0;
 }
 
@@ -564,9 +578,10 @@ static void md_mem_info_parsing(void)
 		s_g_lk_load_img_status |= LK_LOAD_MD_ERR_NO_MD_LOAD;
 		return;
 	}
-	if (of_machine_is_compatible("xiaomi,cannon")) {
-		if (cannon_read_lk_modem_info(&md_inf, md_num)) {
-			CCCI_UTIL_ERR_MSG("Invalid Cannon LK modem table\n");
+	if (of_machine_is_compatible("xiaomi,cannon") ||
+	    of_machine_is_compatible("xiaomi,cezanne")) {
+		if (legacy_read_lk_modem_info(&md_inf, md_num)) {
+			CCCI_UTIL_ERR_MSG("Invalid legacy LK modem table\n");
 			s_g_lk_load_img_status |= LK_LOAD_MD_ERR_LK_INFO_FAIL;
 			return;
 		}
@@ -783,6 +798,14 @@ static int lk_info_parsing_v2(unsigned int *raw_ptr)
 		return -1;
 	}
 
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    (lk_inf.lk_info_version != 3 || lk_inf.lk_info_err_no ||
+	     !(lk_inf.lk_info_ld_flag & BIT(0)) || lk_inf.lk_info_ld_md_errno ||
+	     lk_inf.lk_info_tag_num < 1 ||
+	     lk_inf.lk_info_tag_num > lk_inf.lk_info_size / sizeof(struct _ccci_tag_v2) ||
+	     !j10_md_reserved("ccci_tag_mem", lk_inf.lk_info_base_addr, MAX_LK_INFO_SIZE)))
+		return -EINVAL;
+
 	s_g_tag_phy_addr = (phys_addr_t)lk_inf.lk_info_base_addr;
 	s_g_lk_info_tag_version = (unsigned int)lk_inf.lk_info_version;
 	s_g_tag_cnt = (unsigned int)lk_inf.lk_info_tag_num;
@@ -871,7 +894,8 @@ static int __init collect_lk_boot_arguments(void)
 {
 	/* Device tree method */
 	struct device_node *node = NULL;
-//	int ret;
+int len, ret;
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	unsigned int *raw_ptr;
 
 	node = of_find_compatible_node(NULL, NULL, "mediatek,mddriver");
@@ -880,10 +904,17 @@ static int __init collect_lk_boot_arguments(void)
 		return -1;
 	}
 
-	raw_ptr = (unsigned int *)of_get_property(node, "ccci,modem_info_v2",
-			NULL);
+	raw_ptr = (unsigned int *)of_get_property(node, "ccci,modem_info_v2", &len);
+	if (j10 && (!raw_ptr || len < sizeof(struct _ccci_lk_info_v2))) {
+		of_node_put(node);
+		return -EINVAL;
+	}
 	if (raw_ptr != NULL) {
-		if (lk_info_parsing_v2(raw_ptr) == 1) /* No md enabled in LK */
+		ret = lk_info_parsing_v2(raw_ptr);
+		of_node_put(node);
+		if (j10 && (ret || !s_g_lk_inf_base))
+			return -EINVAL;
+		if (ret == 1) /* No md enabled in LK */
 			return 0;
 		goto _common_process;
 	}
@@ -902,11 +933,18 @@ static int __init collect_lk_boot_arguments(void)
 _common_process:
 	s_g_md_usage_case |= (1 << MD_SYS1);
 
-	lk_tag_inf_parsing_to_args_table();
+	ret = lk_tag_inf_parsing_to_args_table();
+	if (j10 && ret)
+		goto invalid_j10;
 	mtk_ccci_dump_md_mem_layout();
-	mtk_ccci_md_smem_layout_init();
+	ret = mtk_ccci_md_smem_layout_init();
+	if (j10 && ret)
+		goto invalid_j10;
 	md_mem_info_parsing();
-	dump_retrieve_info();
+	if (j10 && !(s_g_md_env_rdy_flag & BIT(MD_SYS1)))
+		goto invalid_j10;
+	if (!j10)
+		dump_retrieve_info();
 	md_chk_hdr_info_parse();
 	share_memory_info_parsing();
 	verify_md_enable_setting();
@@ -931,6 +969,12 @@ _common_process:
 	}
 
 	return 0;
+
+invalid_j10:
+	s_g_md_usage_case = 0;
+	s_g_md_env_rdy_flag = 0;
+	s_g_lk_load_img_status |= LK_LOAD_MD_ERR_LK_INFO_FAIL;
+	return -EINVAL;
 }
 
 /* functions will be called by external */
@@ -1357,6 +1401,10 @@ int __init ccci_util_fo_init(void)
 		return 0;
 	}
 
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		pr_err("ccci: invalid Cezanne LK info, leaving modem disabled\n");
+		return -EINVAL;
+	}
 	node = of_find_compatible_node(NULL, NULL, "mediatek,ccci_util_cfg");
 	if (node == NULL) {
 		CCCI_UTIL_INF_MSG("using v1.\n");
