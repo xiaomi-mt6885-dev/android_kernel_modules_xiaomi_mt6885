@@ -15,8 +15,15 @@ parser = argparse.ArgumentParser()
 parser.add_argument('gki', type=Path)
 parser.add_argument('out', type=Path)
 parser.add_argument('backups', type=Path)
+parser.add_argument('--modem', type=Path, help='Directory of tested CCCI modules to load before Android init')
+parser.add_argument('--peripherals', action='store_true',
+                    help='Use the J10 SPI1/VFP and camera I2C build')
+parser.add_argument('--goodix', action='store_true',
+                    help='Load the J10 Goodix driver with the matching ISEE module')
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
 args = parser.parse_args()
+if args.goodix and not args.peripherals:
+    parser.error('--goodix requires --peripherals for SPI1 and VFP')
 g, out, src = args.gki, args.out, args.backups
 stock = (src / 'official.img').read_bytes()
 info, parts = boot_parts(stock)
@@ -130,6 +137,7 @@ cells('/battery', 'bootmode', 0xf0)
 cells('/battery', 'mediatek,kernel-gauge')
 cells('/battery', 'RBAT_PULL_UP_R', 100000)
 cells('/battery', 'RBAT_PULL_UP_VOLT', 2800)
+cells('/battery', 'charge-full-design-microamp-hours', 4500000)
 cells(gauge, "io-channels", 0x102, 3, 0x102, 0, 0x102, 14, 0x102, 15, 0x102, 16)
 put(gauge, "io-channel-names", "pmic_battery_temp", "pmic_battery_voltage", "pmic_bif_voltage", "pmic_ptim_voltage", "pmic_ptim_r")
 cells('/disp_aal@14009000', 'mtk-dre30-support', 0)
@@ -172,6 +180,15 @@ for bus, path in [(0, '/i2c0@11015000'), (5, '/i2c5@11F00000'), (7, '/i2c7@11D03
     put(path, 'status', 'okay')
     cells(path, 'ch-offset-i2c', 0x100 if bus == 9 else 0)
 
+camera_buses = {2: ('/i2c2@11D01000', 2), 4: ('/i2c4@11D02000', 3),
+                8: ('/i2c8@11D04000', 5)}
+if args.peripherals:
+    for bus, (path, index) in camera_buses.items():
+        put('/aliases', 'i2c' + str(bus), path)
+        put(path, 'compatible', 'mediatek,mt6873-i2c')
+        put(path, 'status', 'okay')
+        cells(path, 'ch-offset-i2c', 0x100)
+
 bus5 = '/i2c5@11F00000'
 remove(bus5, 'mediatek,use-push-pull')
 cells(bus5, 'mediatek,cannon-i2c-frequency', 400000)
@@ -194,6 +211,15 @@ cells(adc, '#io-channel-cells', 1)
 cells(adc, 'phandle', 0x302)
 cells('/battery', 'io-channels', 0x302, 3)
 put('/battery', 'io-channel-names', 'vsys')
+charger = pmu + '/charger'
+sp.check_call(['fdtput', '-c', dt, charger])
+put(charger, 'compatible', 'mediatek,mt6360-chg')
+cells(charger, 'richtek,vinovp-microvolt', 6500000)
+cells(charger, 'phandle', 0x303)
+cells(charger, 'io-channels', 0x302, 1)
+put(charger, 'io-channel-names', 'vbus')
+cells('/battery', 'charger', 0x303)
+cells('/battery', 'power-supplies', 0x303)
 # The 4.14 codec was a standalone platform device. In ACK its
 # regmap comes from the MT6359P MFD, beside the calibration provider.
 pmic = '/pwrap@10026000/mt6359-pmic'
@@ -228,19 +254,69 @@ sram = '/audio_sram@11212000'
 cells(sram, 'prefer-mode', 0)
 cells(sram, 'mode-size', 0x12000, 0x18000)
 cells(sram, 'block-size', 0x1000)
+from wifi.dt import patch as add_consys_resources
+add_consys_resources(dt)
+from modem_dt import patch as add_modem_resources
+add_modem_resources(dt)
+# Allow J10 modules to bind. Only --modem includes them in early boot.
+for md_node in ('/mddriver', '/dpmaif@10014000', '/ap_ccif0@10209000'):
+    cells(md_node, 'xiaomi,cezanne-ack-modem')
+if args.peripherals:
+    from spi.dt import patch as add_spi, verify as verify_spi
+    add_spi(dt)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
 merged = out / 'merged.dtb'
 sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
+if args.peripherals:
+    from camera import fan_dt
+    # LK applies the overlay to the packaged base. Detect the actual conflict
+    # on a trial merge, edit only the base and repeat the merge to verify it.
+    if fan_dt.check(merged):
+        def touch_reset_state():
+            return [sp.check_output(['fdtget', '-tx', merged, node, prop]) for node, prop in (
+                (fan_dt.TOUCH, 'pinctrl-0'), (fan_dt.TOUCH, 'goodix,reset-gpio'),
+                (fan_dt.PIN + '/pins_cmd_dat', 'pinmux'), (fan_dt.PIN, 'phandle'))]
+        touch_reset = touch_reset_state()
+        remove(fan_dt.FAN, 'pinctrl-0 pinctrl-names')
+        sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
+        if fan_dt.check(merged):
+            raise ValueError('Overlay restores the conflicting FAN53870 reset')
+        if touch_reset_state() != touch_reset:
+            raise ValueError('Touch reset changed after removing the FAN pinctrl reference')
+    verify_spi(merged)
+    for bus, (path, index) in camera_buses.items():
+        def read_hex(prop):
+            return sp.check_output(['fdtget', '-t', 'x', merged, path, prop]).split()
+        assert sp.check_output(['fdtget', merged, '/aliases', 'i2c' + str(bus)]).strip().decode() == path
+        assert sp.check_output(['fdtget', merged, path, 'compatible']).strip() == b'mediatek,mt6873-i2c'
+        assert read_hex('clocks') == [b'ae', str(index).encode(), b'36', b'70']
+        assert read_hex('ch-offset-i2c') == read_hex('ch_offset_default') == [b'100']
+        assert read_hex('ch_offset_ccu') == [b'200']
+        assert read_hex('clock-frequency') == [b'61a80']
 assert sp.check_output(['fdtget', merged,
                         '/i2c7@11D03000/aw8697_haptic@5a', 'compatible']).strip() == b'awinic,aw8697_haptic'
+for md_node in ('/mddriver', '/dpmaif@10014000', '/ap_ccif0@10209000'):
+    assert not sp.check_output(['fdtget', '-t', 'x', merged, md_node, 'xiaomi,cezanne-ack-modem']).strip()
+assert sp.check_output(['fdtget', '-t', 'u', merged, '/mddriver', 'mediatek,md-generation']).strip() == b'6297'
+assert sp.check_output(['fdtget', '-t', 'x', merged, '/mddriver', 'power-domains']) == sp.check_output(
+    ['fdtget', '-t', 'x', merged, '/j10-md1-power', 'phandle'])
 assert sp.check_output(['fdtget', merged, '/mt6359_gauge', 'status']).strip() == b'disabled'
 assert sp.check_output(['fdtget', merged, gauge, 'compatible']).strip() == b'mediatek,mt6359p-gauge'
 for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (p, 0x300),
-                    (adc, 0x302), (gauge, 0x301), ('/battery', 0x1b6),
+                    (adc, 0x302), (charger, 0x303), (gauge, 0x301), ('/battery', 0x1b6),
                     ('/chosen', 0xf0), (aux, 0x102)]:
     assert int(sp.check_output(['fdtget', '-t', 'x', merged, node, 'phandle']), 16) == value
+assert sp.check_output(['fdtget', '-t', 'x', merged, '/battery', 'charger']).strip() == b'303'
+assert sp.check_output(['fdtget', merged, charger, 'compatible']).strip() == b'mediatek,mt6360-chg'
+assert sp.check_output(['fdtget', '-t', 'x', merged, charger, 'io-channels']).split() == [b'302', b'1']
+assert sp.check_output(['fdtget', merged, charger, 'io-channel-names']).strip() == b'vbus'
+assert sp.check_output(['fdtget', '-t', 'u', merged, '/battery', 'charge-full-design-microamp-hours']).strip() == b'4500000'
+for prop in ('pmic', 'memory-region', 'vcn13-supply', 'vcn18-supply', 'vcn33_1_bt-supply',
+             'vcn33_1_wifi-supply', 'vcn33_2_wifi-supply'):
+    assert sp.check_output(['fdtget', '-t', 'x', merged, '/consys@18000000', prop]).strip() == sp.check_output(
+        ['fdtget', '-t', 'x', dt, '/consys@18000000', prop]).strip()
 assert b'firmware_class.path=/lib/firmware,/vendor/firmware' in sp.check_output(
     ['fdtget', merged, '/chosen', 'bootargs'])
 for node in [u, m]:
@@ -291,14 +367,35 @@ entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
 for name in ['lib/modules']:
     entries[name] = entry(0o040755)
 graphics = Path(__file__).with_name('graphics.load').read_bytes()
+# The stock ccci_mdinit oneshot expects all three drivers before class core.
+# Keep the early loader unchanged and append the dependency-checked list.
+if args.peripherals:
+    graphics = graphics.rstrip() + b'\nj10-spi1\n'
+if args.goodix:
+    graphics += b'j10-goodix\n'
 if args.hall:
     graphics = graphics.rstrip() + b'\nj10-akm09970\n'
+modem = []
+if args.modem:
+    modem = Path(__file__).with_name('modem.load').read_text().split()
+    if not modem or modem[-1] != 'ccci_dpmaif':
+        raise ValueError('Incomplete J10 modem load list')
+    loaded = set()
+    for name in modem:
+        ko = args.modem / (name + '.ko')
+        deps = sp.check_output(['modinfo', '-F', 'depends', ko], text=True).strip()
+        missing = set(filter(None, deps.split(','))) - loaded
+        if missing or sp.check_output(['modinfo', '-F', 'name', ko], text=True).strip() != name.replace('-', '_'):
+            raise ValueError(f'Invalid {name} module or missing prerequisites {missing}')
+        loaded.add(name.replace('-', '_'))
+    graphics = graphics.rstrip() + b'\n' + ('\n'.join(modem) + '\n').encode()
 # init checks the read-only MFG ready flag before Kbase.
 entries['graphics.load'] = entry(0o100644, graphics)
 for key in ('force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil'):
     entries.pop(key, None)
 for name in ['mtk_wdt', 'cezanne-early', 'isee', 'rpmb-mtk-core', 'ufs-mt6885', 'phy-mtk-tphy', 'mtu3'] + graphics.decode().split():
-    entries['lib/modules/'+name+'.ko'] = entry(0o100644, (out / 'ko' / (name+'.ko')).read_bytes())
+    directory = args.modem if name in modem else out / 'ko'
+    entries['lib/modules/'+name+'.ko'] = entry(0o100644, (directory / (name+'.ko')).read_bytes())
 for name, major, minor in [('kmsg', 1, 11), ('null', 1, 3), ('console', 5, 1)]:
     f, data = entry(0o020600)
     f[9:11] = [major, minor]
@@ -334,8 +431,20 @@ assert actual['lib/firmware/aw8697_haptic.bin'][1] == aw8697_firmware
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
+if args.goodix:
+    assert order.index('mtk_disp_notify') < order.index('j10-spi1') < order.index('j10-goodix')
+    for name in ('isee', 'j10-goodix'):
+        assert b'j10_teei_goodix_detected' in actual[f'lib/modules/{name}.ko'][1]
 if args.hall:
     assert order.index('i2c-mt65xx') < order.index('j10-akm09970')
+if modem:
+    assert order[-len(modem):] == modem
+    assert order.index('j10-auxadc') < order.index('ccci_auxadc')
+    assert order.index('md-power') < order.index('ccci_md_all')
+    for name in modem:
+        assert actual[f'lib/modules/{name}.ko'][1] == (args.modem / (name + '.ko')).read_bytes()
+    assert sp.check_output(['fdtget', '-t', 'x', merged, '/md_auxadc', 'io-channels']).split() == [
+        sp.check_output(['fdtget', '-t', 'x', merged, '/auxadc@11001000', 'phandle']).strip(), b'2']
 for dep in ('mtk_system_heap', 'mtk_gpu_hal', 'mtk_gpufreq_wrapper_legacy',
             'mediatek-drm', 'mtk_gpu_qos', 'thermal_interface'):
     assert order.index(dep) < order.index('ged')
