@@ -28,11 +28,15 @@ parser.add_argument('--btif', action='store_true',
                     help='Register the J10 BTIF transport and clock without starting the radio')
 parser.add_argument('--scp-supply', action='store_true',
                     help='Expose the dedicated SSHUB request for the sensor hub')
+parser.add_argument('--sensor-hub', action='store_true',
+                    help='Load the J10 automatic SCP owner before the vendor sensor HAL')
 parser.add_argument('--imx682', action='store_true',
                     help='Bind main camera pins and VCAMIO for independent sensor testing')
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
 parser.add_argument('--reboot', action='store_true', help='Load the J10 fastboot notifier after the RTC')
 args = parser.parse_args()
+if args.sensor_hub and not args.scp_supply:
+    parser.error('--sensor-hub requires --scp-supply')
 if args.imx682 and not args.fan53870:
     parser.error('--imx682 requires --fan53870 for the main camera supplies')
 if args.fan53870 and not args.peripherals:
@@ -408,6 +412,12 @@ if args.conn_clock:
     graphics = graphics.rstrip() + b'\nconn-clock\n'
 if args.btif:
     graphics = graphics.rstrip() + b'\nj10-btif-clock\nbtif_drv\n'
+if args.sensor_hub:
+    hub = ['hf_manager', 'j10-scp-memory', 'j10-scp-hub', 'j10-scp-core',
+           'j10-nanohub', 'j10-scp-owner']
+    if b'SCP auto ready' not in (out / 'ko/j10-scp-owner.ko').read_bytes():
+        raise ValueError('Expected the automatic J10 SCP owner')
+    graphics = graphics.rstrip() + b'\n' + ('\n'.join(hub) + '\n').encode()
 modem = []
 if args.modem:
     modem = Path(__file__).with_name('modem.load').read_text().split()
@@ -485,6 +495,12 @@ if args.conn_clock:
 if args.btif:
     assert order.index('i2c-clock') < order.index('j10-btif-clock') < order.index('btif_drv')
     for name in ('j10-btif-clock', 'btif_drv'):
+        assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
+if args.sensor_hub:
+    start = order.index(hub[0])
+    assert max(order.index('cez-mfg'), order.index('mt6359p-regulator')) < start
+    assert order[start:start + len(hub)] == hub
+    for name in hub:
         assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
 if modem:
     assert order[-len(modem):] == modem

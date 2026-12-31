@@ -48,6 +48,13 @@ bash cezanne/akm/build.sh
 bash cezanne/conn-clock.sh
 BTIF_OUT="$OUT/btif" bash cezanne/bt/build-btif.sh
 cp "$OUT/btif/ko/"{j10-btif-clock,btif_drv}.ko "$OUT/ko/"
+# Opt in while system suspend and calibration remain under test.
+sensor_args=()
+if [[ ${J10_SENSOR_HUB:-0} == 1 ]]; then
+    SENSORS_OUT="$OUT/sensors" bash cezanne/sensors/build.sh
+    cp "$OUT/sensors/ko/"{hf_manager,j10-scp-memory,j10-scp-hub,j10-scp-core,j10-nanohub,j10-scp-owner}.ko "$OUT/ko/"
+    sensor_args+=(--sensor-hub)
+fi
 CAMERA_OUT="$OUT/camera" bash cezanne/camera/build.sh
 bash cezanne/modem.sh
 
@@ -57,7 +64,7 @@ cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
 cp "$OUT/camera/cez-fan53870.ko" "$OUT/ko/"
 cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
 python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
-    --peripherals --goodix --hall --fan53870 --conn-clock --btif --scp-supply --imx682 --reboot --modem "$MD_OUT/ko"
+    --peripherals --goodix --hall --fan53870 --conn-clock --btif --scp-supply "${sensor_args[@]}" --imx682 --reboot --modem "$MD_OUT/ko"
 (
     cd "$OUT"
     sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS

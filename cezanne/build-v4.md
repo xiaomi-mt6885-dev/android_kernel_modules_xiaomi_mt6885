@@ -38,3 +38,10 @@ regulators. Only a CONSYS consumer requests a power transition. On test079
 the consumer lookup succeeded, the clock had zero enable and prepare counts,
 and the domain remained off (CON=0x12). This test covers registration only.
 The EMI MPU provider, radio firmware and vendor services are separate.
+
+## Sensor hub
+
+Set `J10_SENSOR_HUB=1` to include automatic SCP calibration and Nanohub
+before the stock sensor HAL starts. This opt-in path needs the same
+Cezanne 4.14 sources. See [sensor testing](sensors/README.md) for the
+081 Android results and remaining suspend and calibration checks.
