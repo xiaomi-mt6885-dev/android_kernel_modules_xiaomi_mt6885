@@ -300,7 +300,8 @@ struct mi_layer_state mi_layer_state;
 const char *display_type;
 bool need_fod_animal_in_normal;
 #endif
-
+	/* Legacy J10 Lights request, independent of MI_DISP thermal state. */
+	u32 j10_brightness_clone;
 };
 
 enum dsi_porch_type;

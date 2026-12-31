@@ -7099,7 +7099,85 @@ static const struct drm_encoder_helper_funcs mtk_dsi_encoder_helper_funcs = {
 	.atomic_check = mtk_dsi_atomic_check,
 };
 
+/*
+ * J10 Lights sends soft-backlight levels to the connector. DisplayFeature
+ * polls this file and converts low levels to panel brightness. Preserve
+ * repeated notifications across blank/unblank, even for the same level.
+ */
+static ssize_t brightness_clone_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct mtk_dsi *dsi = connector_to_dsi(dev_get_drvdata(dev));
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dsi->j10_brightness_clone));
+}
+
+static ssize_t brightness_clone_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct mtk_dsi *dsi = connector_to_dsi(dev_get_drvdata(dev));
+	unsigned int level;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &level);
+	if (ret)
+		return ret;
+	/* Lights uses 12-bit logical levels. The panel itself is 11-bit. */
+	if (level > 4095)
+		return -ERANGE;
+
+	WRITE_ONCE(dsi->j10_brightness_clone, level);
+	sysfs_notify(&dev->kobj, NULL, "brightness_clone");
+	return count;
+}
+static DEVICE_ATTR_RW(brightness_clone);
+
+static ssize_t panel_info_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	return sysfs_emit(buf, "panel_name=dsi_j10_38_08_0a_dsc_cmd\n");
+}
+static DEVICE_ATTR_RO(panel_info);
+
+static struct attribute *j10_connector_attrs[] = {
+	&dev_attr_panel_info.attr,
+	&dev_attr_brightness_clone.attr,
+	NULL,
+};
+
+static const struct attribute_group j10_connector_group = {
+	.attrs = j10_connector_attrs,
+};
+
+static bool mtk_dsi_is_j10(struct drm_connector *conn)
+{
+	struct mtk_dsi *dsi = connector_to_dsi(conn);
+
+	return conn->connector_type_id == 1 &&
+		of_machine_is_compatible("xiaomi,cezanne") &&
+		!IS_ERR_OR_NULL(dsi->panel) &&
+		of_device_is_compatible(dsi->panel->dev->of_node,
+					"j10_38_08_0a_dsc_cmd,lcm");
+}
+
+static int mtk_dsi_connector_late_register(struct drm_connector *conn)
+{
+	if (!mtk_dsi_is_j10(conn))
+		return 0;
+
+	return sysfs_create_group(&conn->kdev->kobj, &j10_connector_group);
+}
+
+static void mtk_dsi_connector_early_unregister(struct drm_connector *conn)
+{
+	if (mtk_dsi_is_j10(conn))
+		sysfs_remove_group(&conn->kdev->kobj, &j10_connector_group);
+}
+
 static const struct drm_connector_funcs mtk_dsi_connector_funcs = {
+	.late_register = mtk_dsi_connector_late_register,
+	.early_unregister = mtk_dsi_connector_early_unregister,
 	/*.dpms = drm_atomic_helper_connector_dpms,*/
 	.detect = mtk_dsi_connector_detect,
 	.fill_modes = drm_helper_probe_single_connector_modes,
