@@ -24,9 +24,13 @@ parser.add_argument('--fan53870', action='store_true',
                     help='Load the J10 camera regulators on I2C7')
 parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
+parser.add_argument('--imx682', action='store_true',
+                    help='Bind main camera pins and VCAMIO for independent sensor testing')
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
 parser.add_argument('--reboot', action='store_true', help='Load the J10 fastboot notifier after the RTC')
 args = parser.parse_args()
+if args.imx682 and not args.fan53870:
+    parser.error('--imx682 requires --fan53870 for the main camera supplies')
 if args.fan53870 and not args.peripherals:
     parser.error('--fan53870 requires --peripherals for I2C7 and GPIO134')
 if args.goodix and not args.peripherals:
@@ -275,6 +279,9 @@ if args.peripherals:
     # GPIO134 unit-address node when adding the Goodix overlay.
     from camera import fan_dt
     fan_dt.prepare_base(dt)
+if args.imx682:
+    from imgsensor import imgsensor_dt
+    imgsensor_dt.prepare_base(dt)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
@@ -282,6 +289,8 @@ merged = out / 'merged.dtb'
 sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
 if args.peripherals:
     fan_dt.check(merged)
+    if args.imx682:
+        imgsensor_dt.check(merged)
     verify_spi(merged)
     for bus, (path, index) in camera_buses.items():
         def read_hex(prop):

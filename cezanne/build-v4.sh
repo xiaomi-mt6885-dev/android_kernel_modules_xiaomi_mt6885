@@ -55,7 +55,7 @@ cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
 cp "$OUT/camera/cez-fan53870.ko" "$OUT/ko/"
 cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
 python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
-    --peripherals --goodix --hall --fan53870 --conn-clock --reboot --modem "$MD_OUT/ko"
+    --peripherals --goodix --hall --fan53870 --conn-clock --imx682 --reboot --modem "$MD_OUT/ko"
 (
     cd "$OUT"
     sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS
