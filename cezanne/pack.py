@@ -343,6 +343,15 @@ struct.pack_into('>I', table, 32, len(blob))
 table.extend(blob)
 kernel = image + blob
 entries = read_cpio(gzip.decompress(parts['ramdisk']))
+# Route virtual displays through RenderEngine. The stock composer needs
+# legacy MDP/ION for blits, and the J10 WDMA path has no working writeback.
+prop_path = 'system/etc/ramdisk/build.prop'
+prop_meta, ramdisk_props = entries[prop_path]
+vds_prop = b'debug.sf.enable_hwc_vds=0'
+if any(line.strip().split(b'=', 1)[0].strip() == vds_prop.split(b'=')[0]
+       for line in ramdisk_props.splitlines()):
+    raise ValueError('Unexpected J10 virtual display setting in stock ramdisk')
+entries[prop_path] = prop_meta, ramdisk_props + b'\n' + vds_prop + b'\n'
 fstabs = ['fstab.mt6885', 'fstab.mt6889', 'fstab.emmc']
 for name in fstabs:
     entries[name] = entries[name][0], (src / name).read_bytes()
@@ -441,6 +450,9 @@ result.extend(bytes((64 << 20) - len(result)))
 check, packed = boot_parts(bytes(result))
 assert packed['kernel'] == kernel and packed['dtb'][64:] == blob
 actual = read_cpio(gzip.decompress(packed['ramdisk']))
+assert actual[prop_path][1] == entries[prop_path][1]
+assert actual[prop_path][1].splitlines().count(vds_prop) == 1
+assert not {'force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil'} & actual.keys()
 assert list(actual).index('lib') < list(actual).index('lib/firmware') < list(actual).index('lib/firmware/aw8697_haptic.bin')
 for name in fstabs + ['init', 'cezanne-init', 'graphics.load', 'lib/firmware/valhall-1691526.wa', 'lib/firmware/aw8697_haptic.bin']:
     assert actual[name][1] == entries[name][1]
