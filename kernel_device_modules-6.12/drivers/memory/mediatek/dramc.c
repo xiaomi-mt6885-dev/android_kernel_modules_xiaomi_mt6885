@@ -22,6 +22,91 @@ static struct platform_device *dramc_pdev;
 static struct platform_driver dramc_drv;
 static struct regulator *reg_vdram2;
 
+/* MT6885 LK describes four channels, each with DRAMC AO/NAO and
+ * DDRPHY AO/NAO, followed by one shared SPM resource. Check the physical
+ * order before mapping anything. The older binding uses underscores.
+ */
+static int j10_dramc_layout(struct platform_device *pdev, struct dramc_dev_t *d)
+{
+	static const u32 base[] = { 0x10230000, 0x10234000, 0x10238000, 0x10236000 };
+	static const u32 size[] = { 0x2000, 0x1000, 0x2000, 0x1000 };
+	struct resource *res;
+	unsigned int i;
+
+	if (!of_machine_is_compatible("mediatek,mt6885") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6885-dramc") ||
+	    d->support_ch_cnt != 4 || d->ch_cnt != 4 ||
+	    d->dram_type != TYPE_LPDDR4X)
+		return -EINVAL;
+
+	for (i = 0; i < 17; i++) {
+		u32 start = i == 16 ? 0x10006000 : base[i / 4] + (i % 4) * 0x10000;
+		u32 len = i == 16 ? 0x1000 : size[i / 4];
+
+		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
+		if (!res || (res->flags & (IORESOURCE_DISABLED | IORESOURCE_UNSET)) ||
+		    res->start != start || resource_size(res) != len)
+			return -EINVAL;
+	}
+	return platform_get_resource(pdev, IORESOURCE_MEM, 17) ? -EINVAL : 0;
+}
+
+static int j10_fmeter_init(struct device_node *np, struct fmeter_dev_t *f,
+			   struct mr4_dev_t *mr4)
+{
+	const struct {
+		const char *name;
+		struct reg_ctrl_t *reg;
+		u32 offset[2];
+		u32 mask;
+		u32 shift;
+	} fields[] = {
+		{ "mr4_rg", &mr4->mr4_rg, { 0x090 }, 0xffff, 0 },
+		{ "shu_lv", &f->shu_lv, { 0x50c }, 0x30000, 16 },
+		{ "pll_id", &f->pll_id, { 0x50c }, 0x100, 8 },
+		{ "pll_md", f->pll_md, { 0x744, 0x744 }, 0x100, 8 },
+		{ "sdmpcw", f->sdmpcw, { 0x704, 0x724 }, 0xffff0000, 16 },
+		{ "prediv", f->prediv, { 0x708, 0x728 }, 0xc0000, 18 },
+		{ "posdiv", f->posdiv, { 0x708, 0x728 }, 0x7, 0 },
+		{ "ckdiv4", f->ckdiv4, { 0x874, 0x874 }, 0x4, 2 },
+		{ "cldiv2", f->cldiv2, { 0x8b4, 0x8b4 }, 0x2, 1 },
+		{ "fbksel", f->fbksel, { 0x70c, 0x70c }, 0x40, 6 },
+		{ "dqsopen", f->dqsopen, { 0x870, 0x870 }, 0x100000, 20 },
+		{ "dqopen", f->dqopen, { 0x870, 0x870 }, 0x200000, 21 },
+	};
+	unsigned int i, j;
+
+	if (of_property_read_u32(np, "mr4_version", &mr4->version) || mr4->version != 1 ||
+	    of_property_read_u32(np, "fmeter_version", &f->version) || f->version != 1 ||
+	    of_property_read_u32(np, "crystal_freq", &f->crystal_freq) ||
+	    f->crystal_freq != 52 ||
+	    of_property_read_u32(np, "shu_of", &f->shu_of) || f->shu_of != 0x700)
+		return -EINVAL;
+
+	/* Pin PLL index to 0..1 and shuffle to 0..3. The highest permitted
+	 * DDRPHY AO access is 0x8b4 + 3 * 0x700 = 0x1db4, inside 0x2000.
+	 */
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		int count = fields[i].offset[1] ? 2 : 1;
+		u32 values[6];
+
+		if (of_property_read_variable_u32_array(np, fields[i].name, values,
+						       count * 3, count * 3) != count * 3)
+			return -EINVAL;
+		for (j = 0; j < count; j++) {
+			struct reg_ctrl_t *r = &fields[i].reg[j];
+
+			r->offset = values[j * 3];
+			r->mask = values[j * 3 + 1];
+			r->shift = values[j * 3 + 2];
+			if (r->offset != fields[i].offset[j] ||
+			    r->mask != fields[i].mask || r->shift != fields[i].shift)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 static int mr4_v1_init(struct platform_device *pdev,
 	struct mr4_dev_t *mr4_dev_ptr)
 {
@@ -229,6 +314,7 @@ static int dramc_probe(struct platform_device *pdev)
 {
 	struct device_node *dramc_node = pdev->dev.of_node;
 	struct dramc_dev_t *dramc_dev_ptr;
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	unsigned int vdram2_enable;
 	unsigned int mr4_version;
 	unsigned int fmeter_version;
@@ -286,8 +372,23 @@ static int dramc_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	ret = of_property_read_u32(dramc_node, "mr4-version", &mr4_version);
-	if (ret)
+	if (j10) {
+		struct fmeter_dev_t *fm;
+		struct mr4_dev_t *mr4;
+
+		ret = j10_dramc_layout(pdev, dramc_dev_ptr);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "Invalid J10 DRAM layout\n");
+		fm = devm_kzalloc(&pdev->dev, sizeof(*fm), GFP_KERNEL);
+		mr4 = devm_kzalloc(&pdev->dev, sizeof(*mr4), GFP_KERNEL);
+		if (!fm || !mr4)
+			return -ENOMEM;
+		ret = j10_fmeter_init(dramc_node, fm, mr4);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "Invalid J10 DRAM meter\n");
+		dramc_dev_ptr->mr4_dev_ptr = mr4;
+		dramc_dev_ptr->fmeter_dev_ptr = fm;
+	} else if (of_property_read_u32(dramc_node, "mr4-version", &mr4_version))
 		pr_info("%s: not support mr4\n", __func__);
 	else if (mr4_version == 1) {
 		dramc_dev_ptr->mr4_dev_ptr = devm_kmalloc(&pdev->dev,
@@ -335,7 +436,7 @@ static int dramc_probe(struct platform_device *pdev)
 	}
 
 #if IS_ENABLED(CONFIG_CANNON_BRINGUP)
-	if (!dramc_dev_ptr->support_ch_cnt || dramc_dev_ptr->support_ch_cnt > 2 ||
+	if (!dramc_dev_ptr->support_ch_cnt || dramc_dev_ptr->support_ch_cnt > (j10 ? 4 : 2) ||
 	    !dramc_dev_ptr->ch_cnt || dramc_dev_ptr->ch_cnt > dramc_dev_ptr->support_ch_cnt ||
 	    !dramc_dev_ptr->rk_cnt || dramc_dev_ptr->rk_cnt > 2 ||
 	    !dramc_dev_ptr->freq_cnt || dramc_dev_ptr->freq_cnt > 16 ||
@@ -449,6 +550,9 @@ static int dramc_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (j10)
+		goto create_files;
+
 	ret = of_property_read_u32(
 		dramc_node, "fmeter-version", &fmeter_version);
 	if (ret) {
@@ -502,6 +606,7 @@ static int dramc_probe(struct platform_device *pdev)
 	} else
 		dramc_dev_ptr->fmeter_dev_ptr = NULL;
 
+create_files:
 	ret = driver_create_file(
 		pdev->dev.driver, &driver_attr_binning_test);
 	if (ret) {
@@ -724,7 +829,33 @@ static unsigned int fmeter_v0(struct dramc_dev_t *dramc_dev_ptr)
 }
 
 
-static unsigned int fmeter_v1(struct dramc_dev_t *dramc_dev_ptr)
+static unsigned int j10_decode_freq(unsigned int vco_freq)
+{
+	switch (vco_freq) {
+	case 4264:
+		return 4266;
+	case 3718:
+		return 3733;
+	case 3068:
+		return 3200;
+	case 2366:
+		return 2400;
+	case 1859:
+		return 1866;
+	case 1534:
+		return 1600;
+	case 1144:
+		return 1200;
+	case 754:
+		return 800;
+	case 396:
+		return 400;
+	}
+
+	return vco_freq;
+}
+
+static unsigned int fmeter_v1(struct dramc_dev_t *dramc_dev_ptr, bool j10)
 {
 	struct fmeter_dev_t *fmeter_dev_ptr =
 		(struct fmeter_dev_t *)dramc_dev_ptr->fmeter_dev_ptr;
@@ -806,6 +937,18 @@ static unsigned int fmeter_v1(struct dramc_dev_t *dramc_dev_ptr)
 	dqopen = (readl(dramc_dev_ptr->ddrphy_chn_base_ao[0] + offset) &
 		fmeter_dev_ptr->dqopen[pll_id_val].mask) >>
 		fmeter_dev_ptr->dqopen[pll_id_val].shift;
+
+	/* MT6885 v1 uses integer PCW and a fixed open-loop divide by 4.
+	 * It never accesses ckdiv4_ca, which would reach 0x2074 in SHU3.
+	 */
+	if (j10) {
+		vco_freq = ((fmeter_dev_ptr->crystal_freq >> prediv_val) *
+			    (sdmpcw_val >> 8)) >> posdiv_val >> ckdiv4_val >>
+			    pll_md_val >> cldiv2_val << fbksel;
+		if (dqsopen || dqopen)
+			vco_freq >>= 2;
+		return j10_decode_freq(vco_freq);
+	}
 
 	offset = fmeter_dev_ptr->ckdiv4_ca[pll_id_val].offset +
 		fmeter_dev_ptr->shu_of * shu_lv_val;
@@ -1045,7 +1188,7 @@ unsigned int mtk_dramc_get_data_rate(void)
         if (fmeter_dev_ptr->version == 0)
                 return fmeter_v0(dramc_dev_ptr);
 	else if (fmeter_dev_ptr->version == 1)
-		return fmeter_v1(dramc_dev_ptr);
+		return fmeter_v1(dramc_dev_ptr, of_machine_is_compatible("xiaomi,cezanne"));
 	else if (fmeter_dev_ptr->version == 2)
 		return fmeter_v2(dramc_dev_ptr);
 	else if (fmeter_dev_ptr->version == 3)
