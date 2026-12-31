@@ -4,7 +4,7 @@
 import subprocess
 import sys
 
-from common import DRIVERS, HERE, extract, options, run_test, source
+from common import DRIVERS, HERE, extract, function, options, run_test, source
 
 
 def check_layout(args):
@@ -62,6 +62,10 @@ def check_dtb(dtb):
 def main():
     args = options(__doc__, dt=True)
     check_layout(args)
+    sysfs = source(DRIVERS / "ccci_util/ccci_util_lib_sys.c")
+    slots = function(sysfs, "static ssize_t ccci_md_enable_show(")
+    slots += function(sysfs, "static ssize_t kcfg_setting_show(")
+    run_test("slots", slots, args)
     for script in ("check-power.py", "check-start.py"):
         cmd = [sys.executable, "-B", HERE / script, "--cc", args.cc]
         if args.out is not None:

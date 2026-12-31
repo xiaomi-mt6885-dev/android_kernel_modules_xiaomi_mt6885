@@ -7,6 +7,7 @@
 #include "mt-plat/mtk_ccci_common.h"
 #include <linux/slab.h>
 #include <linux/kobject.h>
+#include <linux/of.h>
 #include "ccci_util_log.h"
 #include "ccci_util_lib_sys.h"
 
@@ -138,7 +139,9 @@ static ssize_t ccci_md_enable_show(char *buf)
 	else
 		md_en = 'D';
 
-	/* Final string */
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		return snprintf(buf, 32, "%c-D-D-D-D (1->5)\n", md_en);
+
 	return snprintf(buf, 32, "md_en=%c\n", md_en);
 }
 
@@ -234,6 +237,7 @@ CCCI_ATTR(ft_info, 0444, &ccci_ft_inf_show, NULL);
 
 static ssize_t kcfg_setting_show(char *buf)
 {
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
 	unsigned int curr = 0;
 	int actual_write = 0;
 	char md_en;
@@ -248,7 +252,7 @@ static ssize_t kcfg_setting_show(char *buf)
 	/* Reserve 16 byte to store size info */
 	actual_write = snprintf(&buf[curr],
 					4096 - 16 - curr,
-					"[modem num]:1\n");
+					"[modem num]:%d\n", j10 ? md_en == '1' : 1);
 	if (actual_write < 0) {
 		CCCI_UTIL_ERR_MSG(
 			"%s-%d:snprintf fail,actual_write=%d\n",
@@ -257,9 +261,13 @@ static ssize_t kcfg_setting_show(char *buf)
 	} else if (actual_write >= 4096 - 16 - curr)
 		actual_write = 4096 - 16 - curr - 1;
 	curr += actual_write;
-	/* Reserve 16 byte to store size info */
+	/*
+	 * J10 starts ccci_mdinit for both MD1 and MD3. Its legacy parser
+	 * expects five slots even when only MD1 exists. Explicitly disable
+	 * MD2..5 so a second initializer cannot compete for ccci_fs.
+	 */
 	actual_write = snprintf(&buf[curr], 4096 - 16 - curr,
-		"[modem en]:%c\n", md_en);
+		j10 ? "[modem en]:%c-0-0-0-0\n" : "[modem en]:%c\n", md_en);
 	if (actual_write < 0) {
 		CCCI_UTIL_ERR_MSG(
 			"%s-%d:snprintf fail,actual_write=%d\n",

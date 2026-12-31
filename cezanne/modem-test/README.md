@@ -4,7 +4,7 @@ Run these checks on Linux or WSL with Python 3.9 or later, a host C compiler
 and its UBSan runtime. The optional device tree check also uses `fdtget`
 from device-tree-compiler.
 
-Run all three C tests from the modules checkout.
+Run all four C tests from the modules checkout.
 
 ```sh
 python3 -B cezanne/modem-test/check.py
@@ -32,6 +32,8 @@ unnecessary.
 - `check.py` verifies shared memory sizes, offsets, overlap and four malformed
   layouts. With `--dtb` it also checks MD1, the power provider and the ten
   named CCIF and DPMAIF clocks.
+- The slots test in `check.py` checks the five MD flags read by J10
+  `ccci_mdinit`, the byte count and the original output on other boards.
 - `check-power.py` exercises LK power retention, register write order and
   four timeout paths with a mock regmap.
 - `check-start.py` exercises first boot, restart, missing interfaces, clock

@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise the exact strings consumed by the vendor modem initializers. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+
+static bool cezanne, enabled;
+static unsigned int ccci_port_ver = 6;
+#define CCCI_UTIL_INF_MSG(...) ((void)0)
+#define CCCI_UTIL_ERR_MSG(...) assert(0)
+#define of_machine_is_compatible(name) (cezanne && !strcmp(name, "xiaomi,cezanne"))
+#define get_modem_is_enabled() enabled
+#define get_md_img_type() 14
+#define check_rat_at_md_img(rat) (!strcmp(rat, "C"))
+
+/* DRIVER_CODE */
+
+static void check(bool j10, bool on, const char *slots, const char *summary)
+{
+	char config[4096], state[32], expected[4096];
+	ssize_t n;
+	int bytes;
+
+	cezanne = j10;
+	enabled = on;
+	n = ccci_md_enable_show(state);
+	assert(n == (ssize_t)strlen(summary) && !strcmp(state, summary));
+	n = kcfg_setting_show(config);
+	bytes = snprintf(expected, sizeof(expected),
+			 "[modem num]:%d\n[modem en]:%s\n"
+			 "[MTK_ECCCI_C2K]:1\n[ccci_drv_ver]:V2\n"
+			 "[MTK_MD_CAP]:14\n", j10 && !on ? 0 : 1, slots);
+	assert(bytes > 0 && bytes < (int)sizeof(expected) - 16);
+	snprintf(expected + bytes, 16, "total:%d\n", bytes);
+	assert(n == (ssize_t)strlen(expected) && !strcmp(config, expected));
+}
+
+int main(void)
+{
+	check(true, true, "1-0-0-0-0", "E-D-D-D-D (1->5)\n");
+	check(true, false, "0-0-0-0-0", "D-D-D-D-D (1->5)\n");
+	check(false, true, "1", "md_en=E\n");
+	check(false, false, "0", "md_en=D\n");
+	puts("J10 modem slots: present, absent, byte count and generic output PASS");
+	return 0;
+}
