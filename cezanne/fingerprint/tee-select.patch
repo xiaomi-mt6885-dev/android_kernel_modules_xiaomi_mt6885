@@ -1,0 +1,22 @@
+--- a/tz_driver/include/teei_fp.h
++++ b/tz_driver/include/teei_fp.h
+@@ -11 +11,2 @@
+-extern struct TEEC_UUID uuid_fp;
++int j10_teei_goodix_detected(void);
++struct TEEC_UUID *j10_teei_fp_uuid(void);
+--- a/tz_driver/teei_fp.c
++++ b/tz_driver/teei_fp.c
+@@ -16 +16 @@
+-struct TEEC_UUID uuid_fp = { 0x7778c03f, 0xc30c, 0x4dd0,
++static struct TEEC_UUID uuid_fp = { 0x7778c03f, 0xc30c, 0x4dd0,
+@@ -17,0 +18,2 @@
++#include "tee-select.h"
++
+@@ -37 +39 @@
+-	ret = ut_pf_gp_transfer_user_data(&context, &uuid_fp, 1, buffer, size);
++	ret = ut_pf_gp_transfer_user_data(&context, j10_teei_fp_uuid(), 1, buffer, size);
+--- a/tz_vfs/vfsFun.c
++++ b/tz_vfs/vfsFun.c
+@@ -124 +124 @@
+-		ret = copy_to_user((void *)arg, &uuid_fp,
++		ret = copy_to_user((void *)arg, j10_teei_fp_uuid(),

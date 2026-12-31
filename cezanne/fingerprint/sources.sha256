@@ -1,0 +1,7 @@
+85636173a5536419d1df4636395602b5364e0e272bd72200981668da0271b68d  kernel_device_modules-6.12/drivers/tee/teei/400/tz_driver/teei_fp.c
+bb7014bb7385cce0e0c33dea23d33f0c6434722b0ae4a4112937aa3783e9d161  kernel_device_modules-6.12/drivers/tee/teei/400/tz_driver/include/teei_fp.h
+1caf5925e2b9ebc1d053443fc6b6f754423e570678663f65257c102747a9786a  kernel_device_modules-6.12/drivers/tee/teei/400/tz_vfs/vfsFun.c
+0d7f4b448f0bb82b9ed22b1741d4b927bc6b81386e79d9b92427cbdbd73265c9  kernel_device_modules-6.12/drivers/tee/teei/400/Makefile
+a9321a5d05574326e76091b0349c6275422c14eafca4dc70767506fde9512014  ../stock/drivers/input/fingerprint/goodix/gf_spi_tee.c
+c8660acd63be192556942c4f7dac3bf43785c4978f8fe23873d1b249e4c7dea8  ../stock/drivers/input/fingerprint/goodix/gf_spi_tee.h
+5feaacb58db278c45dab813b88ab4c91d75ea4ed33d3181de40f67c08d770574  kernel_device_modules-6.12/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_notify.h

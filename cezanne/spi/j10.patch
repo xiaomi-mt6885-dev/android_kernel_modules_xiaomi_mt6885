@@ -1,0 +1,187 @@
+--- a/j10-spi1.c
++++ b/j10-spi1.c
+@@ -23,0 +24 @@
++#include "j10-spi-clock.h"
+@@ -180,12 +180,0 @@
+-static const struct mtk_spi_compatible mtk_common_compat;
+-
+-static const struct mtk_spi_compatible mt2712_compat = {
+-	.must_tx = true,
+-};
+-
+-static const struct mtk_spi_compatible mtk_ipm_compat = {
+-	.enhance_timing = true,
+-	.dma_ext = true,
+-	.ipm_design = true,
+-};
+-
+@@ -197,32 +185,0 @@
+-};
+-
+-static const struct mtk_spi_compatible mt7622_compat = {
+-	.must_tx = true,
+-	.enhance_timing = true,
+-};
+-
+-static const struct mtk_spi_compatible mt8173_compat = {
+-	.need_pad_sel = true,
+-	.must_tx = true,
+-};
+-
+-static const struct mtk_spi_compatible mt8183_compat = {
+-	.need_pad_sel = true,
+-	.must_tx = true,
+-	.enhance_timing = true,
+-};
+-
+-static const struct mtk_spi_compatible mt6893_compat = {
+-	.need_pad_sel = true,
+-	.must_tx = true,
+-	.enhance_timing = true,
+-	.dma_ext = true,
+-	.no_need_unprepare = true,
+-};
+-
+-static const struct mtk_spi_compatible mt6991_compat = {
+-	.need_pad_sel = true,
+-	.must_tx = true,
+-	.enhance_timing = true,
+-	.dma_ext = true,
+-	.ipm_design = true,
+@@ -241,39 +198 @@
+-	{ .compatible = "mediatek,spi-ipm",
+-		.data = (void *)&mtk_ipm_compat,
+-	},
+-	{ .compatible = "mediatek,mt2701-spi",
+-		.data = (void *)&mtk_common_compat,
+-	},
+-	{ .compatible = "mediatek,mt2712-spi",
+-		.data = (void *)&mt2712_compat,
+-	},
+-	{ .compatible = "mediatek,mt6589-spi",
+-		.data = (void *)&mtk_common_compat,
+-	},
+-	{ .compatible = "mediatek,mt6765-spi",
+-		.data = (void *)&mt6765_compat,
+-	},
+-	{ .compatible = "mediatek,mt6991-spi",
+-		.data = (void *)&mt6991_compat,
+-	},
+-	{ .compatible = "mediatek,mt7622-spi",
+-		.data = (void *)&mt7622_compat,
+-	},
+-	{ .compatible = "mediatek,mt7629-spi",
+-		.data = (void *)&mt7622_compat,
+-	},
+-	{ .compatible = "mediatek,mt8135-spi",
+-		.data = (void *)&mtk_common_compat,
+-	},
+-	{ .compatible = "mediatek,mt8173-spi",
+-		.data = (void *)&mt8173_compat,
+-	},
+-	{ .compatible = "mediatek,mt8183-spi",
+-		.data = (void *)&mt8183_compat,
+-	},
+-	{ .compatible = "mediatek,mt8192-spi",
+-		.data = (void *)&mt6765_compat,
+-	},
+-	{ .compatible = "mediatek,mt6893-spi",
+-		.data = (void *)&mt6893_compat,
+-	},
++	{ .compatible = "xiaomi,cezanne-spi1", .data = &mt6765_compat },
+@@ -1179,0 +1099 @@
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+@@ -1181,0 +1102,3 @@
++	if (!of_machine_is_compatible("xiaomi,cezanne") || !res ||
++	    res->start != 0x11010000 || resource_size(res) != 0x100)
++		return -ENODEV;
+@@ -1258,10 +1181 @@
+-	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
+-	if (IS_ERR(mdata->parent_clk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
+-				     "failed to get parent-clk\n");
+-
+-	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
+-	if (IS_ERR(mdata->sel_clk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk), "failed to get sel-clk\n");
+-
+-	mdata->spi_clk = devm_clk_get(dev, "spi-clk");
++	mdata->spi_clk = j10_spi_clock(dev);
+@@ -1269,9 +1183 @@
+-		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk), "failed to get spi-clk\n");
+-
+-	mdata->spi_hclk = devm_clk_get_optional(dev, "hclk");
+-	if (IS_ERR(mdata->spi_hclk))
+-		return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk), "failed to get hclk\n");
+-
+-	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
++		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk), "SPI1 clock unavailable\n");
+@@ -1298,2 +1203,0 @@
+-
+-	cpu_latency_qos_add_request(&mdata->qos_request, PM_QOS_DEFAULT_VALUE);
+@@ -1326,0 +1231 @@
++	cpu_latency_qos_add_request(&mdata->qos_request, PM_QOS_DEFAULT_VALUE);
+@@ -1331,0 +1237 @@
++		cpu_latency_qos_remove_request(&mdata->qos_request);
+@@ -1367 +1273,4 @@
+-	pm_runtime_put_noidle(&pdev->dev);
++	if (ret < 0)
++		pm_runtime_put_noidle(&pdev->dev);
++	else
++		pm_runtime_put_sync_suspend(&pdev->dev);
+@@ -1487 +1396 @@
+-		.name = "mtk-spi",
++		.name = "j10-spi1",
+@@ -1500 +1409 @@
+-MODULE_ALIAS("platform:mtk-spi");
++MODULE_ALIAS("platform:j10-spi1");
+--- a/mt6360-regulator.c
++++ b/mt6360-regulator.c
+@@ -475,0 +476,38 @@
++/* Keep touchscreen LDO2 registered if the optional VFP supply fails. */
++static int j10_register_vfp(struct platform_device *pdev, struct mt6360_regulator_data *mrd)
++{
++	const struct mt6360_regulator_desc *desc = &mt6360_regulator_descs[MT6360_REGULATOR_LDO1];
++	struct regulator_config cfg = {
++		.dev = pdev->dev.parent, .driver_data = mrd, .regmap = mrd->regmap,
++	};
++	struct regulator_dev *rdev;
++	void *group;
++	int ret;
++
++	if (desc->desc.id != MT6360_REGULATOR_LDO1)
++		return -EINVAL;
++	cfg.of_node = cannon_mt6360_profile(cfg.dev, desc->desc.name);
++	if (!cfg.of_node)
++		return -ENOENT;
++	group = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
++	if (!group) {
++		of_node_put(cfg.of_node);
++		return -ENOMEM;
++	}
++	cfg.init_data = of_get_regulator_init_data(&pdev->dev, cfg.of_node, &desc->desc);
++	if (cfg.init_data) {
++		rdev = devm_regulator_register(&pdev->dev, &desc->desc, &cfg);
++		ret = IS_ERR(rdev) ? PTR_ERR(rdev) :
++			mt6360_regulator_irq_register(pdev, rdev, desc->irq_tables,
++						      desc->irq_table_size);
++	} else {
++		ret = -EINVAL;
++	}
++	of_node_put(cfg.of_node);
++	if (ret)
++		devres_release_group(&pdev->dev, group);
++	else
++		devres_remove_group(&pdev->dev, group);
++	return ret;
++}
++
+@@ -553,0 +592,6 @@
++	if (cezanne) {
++		ret = j10_register_vfp(pdev, mrd);
++		if (ret)
++			dev_warn(&pdev->dev, "VFP unavailable (%d), keeping touch LDO2\n", ret);
++	}
++
