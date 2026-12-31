@@ -40,6 +40,7 @@ echo "Building J10 in $OUT"
 # power.sh needs the vendor copy and fingerprint needs the DRM symbols.
 bash cezanne/graphics.sh
 bash cezanne/build.sh
+bash cezanne/reboot/stage.sh
 mv "$OUT/v4-current" "$OUT/v4-base"
 bash cezanne/spi/build.sh
 bash cezanne/fingerprint/build.sh
@@ -51,7 +52,7 @@ cp "$OUT/spi067/ko/"{mt6360-regulator,j10-spi1}.ko "$OUT/ko/"
 cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
 cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
 python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
-    --peripherals --goodix --hall --modem "$MD_OUT/ko"
+    --peripherals --goodix --hall --reboot --modem "$MD_OUT/ko"
 (
     cd "$OUT"
     sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS

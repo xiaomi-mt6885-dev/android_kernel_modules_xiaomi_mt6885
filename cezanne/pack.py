@@ -21,6 +21,7 @@ parser.add_argument('--peripherals', action='store_true',
 parser.add_argument('--goodix', action='store_true',
                     help='Load the J10 Goodix driver with the matching ISEE module')
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
+parser.add_argument('--reboot', action='store_true', help='Load the J10 fastboot notifier after the RTC')
 args = parser.parse_args()
 if args.goodix and not args.peripherals:
     parser.error('--goodix requires --peripherals for SPI1 and VFP')
@@ -367,6 +368,11 @@ entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
 for name in ['lib/modules']:
     entries[name] = entry(0o040755)
 graphics = Path(__file__).with_name('graphics.load').read_bytes()
+if args.reboot:
+    rtc = b'rtc-mt6397\n'
+    if graphics.splitlines().count(rtc.rstrip()) != 1:
+        raise ValueError('J10 reboot needs exactly one RTC driver')
+    graphics = graphics.replace(rtc, rtc + b'j10-reboot\n')
 # The stock ccci_mdinit oneshot expects all three drivers before class core.
 # Keep the early loader unchanged and append the dependency-checked list.
 if args.peripherals:
@@ -431,6 +437,9 @@ assert actual['lib/firmware/aw8697_haptic.bin'][1] == aw8697_firmware
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
+if args.reboot:
+    assert order.index('j10-reboot') == order.index('rtc-mt6397') + 1
+    assert actual['lib/modules/j10-reboot.ko'][1] == (out / 'ko/j10-reboot.ko').read_bytes()
 if args.goodix:
     assert order.index('mtk_disp_notify') < order.index('j10-spi1') < order.index('j10-goodix')
     for name in ('isee', 'j10-goodix'):
