@@ -1,0 +1,31 @@
+# Cezanne J10 v4 build (test071)
+
+From the modules checkout, run the following on a Linux filesystem.
+
+```sh
+OUT=../out/j10-071 bash cezanne/build-v4.sh
+(cd ../out/j10-071 && sha256sum -c SHA256SUMS)
+```
+
+Use a fresh OUT path without spaces. The script rejects an existing directory.
+Omit OUT to create a unique directory under ../out. Relative paths resolve
+from the modules checkout. The final pair is in OUT/v4-current. OUT/v4-base
+is an intermediate build. The script builds the vendor drivers and early
+init, then adds SPI1, the matching Goodix and ISEE drivers, AKM09970 and the
+modules in modem.load. It leaves personal KernelSU files untouched and
+excludes them from the build. It does not flash or test the phone.
+
+## Local inputs
+
+- GKI defaults to `$HOME/cannon/gki-6.18.39`. Supply the prepared
+  `6.18.39-android17-6-g17b650a4e41b-ab17093686-4k` tree with common,
+  out, out-vendor, dl/Image.gz, toolchain/clang-r596125 and the built
+  modules/gki-ko/ack-helpers directory including Module.symvers. The
+  kernel image and four ACK helper modules are reused from this tree.
+- Keep the original Cezanne 4.14 sources in ../stock for the Goodix and
+  AKM source checks. BACKUPS defaults to ../backups and needs the unpatched
+  MIUI V14.0.5.0 SJNCNXM boot as official.img, the matching dtbo.img,
+  fstab.emmc, fstab.mt6885, fstab.mt6889 and the J10 CS35L41, AW8697 and
+  GT9896 firmware files listed in build-v4.sh.
+- Install Bash, GNU make and coreutils, Python 3, rsync, patch, kmod,
+  device-tree-compiler and aarch64-linux-gnu-gcc with static libc.

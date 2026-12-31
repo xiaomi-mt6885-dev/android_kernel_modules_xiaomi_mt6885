@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-g=$HOME/cannon/gki-6.18.39
-o=$(realpath -m ../out/akm068)
+g=${GKI:-$HOME/cannon/gki-6.18.39}
+o=$(realpath -m "${OUT:-../out}/akm068")
 b=$o/build
 mkdir -p "$b" "$o/ko"
 export PATH="$g/toolchain/clang-r596125/bin:$PATH"

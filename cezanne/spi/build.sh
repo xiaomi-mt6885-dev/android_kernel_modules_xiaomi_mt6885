@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-g=$HOME/cannon/gki-6.18.39
+g=${GKI:-$HOME/cannon/gki-6.18.39}
 v=$(realpath kernel_device_modules-6.12)
 wd=$(realpath cezanne/spi)
-o=$(realpath -m ../out/spi067)
+o=$(realpath -m "${OUT:-../out}/spi067")
 b=$o/build
 mkdir -p "$b" "$o/ko"
 export PATH="$g/toolchain/clang-r596125/bin:$PATH"

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-g=$HOME/cannon/gki-6.18.39
+g=${GKI:-$HOME/cannon/gki-6.18.39}
 v=$(realpath kernel_device_modules-6.12)
 wd=$(realpath cezanne/fingerprint)
-out=$(realpath -m ../out)
+out=$(realpath -m "${OUT:-../out}")
 o=$out/fp068
 b=$o/build
 tee=$o/isee

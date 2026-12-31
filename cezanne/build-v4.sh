@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build the unpatched J10 boot / vendor_boot pair. See build-v4.md.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+GKI=$(realpath -e "${GKI:-$HOME/cannon/gki-6.18.39}")
+BACKUPS=$(realpath -e "${BACKUPS:-../backups}")
+export GKI BACKUPS PYTHONDONTWRITEBYTECODE=1
+export PATH="$GKI/toolchain/clang-r596125/bin:$PATH"
+
+# Check local inputs before starting the vendor build.
+for file in "$GKI"/{common/Makefile,dl/Image.gz,toolchain/clang-r596125/bin/clang} \
+            "$GKI"/{out,out-vendor}/{.config,Module.symvers} \
+            "$GKI"/modules/gki-ko/ack-helpers/{Module.symvers,drm_{display,dma}_helper.ko,kfifo_buf.ko,industrialio-triggered-buffer.ko} \
+            "$BACKUPS"/{official.img,dtbo.img,fstab.emmc,fstab.mt6885,fstab.mt6889} \
+            "$BACKUPS"/{cs35l41-dsp1-spk-prot.{bin,wmfw},RCV-cs35l41-dsp1-spk-prot.bin} \
+            "$BACKUPS"/{aw8697_haptic.bin,aw8697_rtp_1.bin,goodix_gt9896_{cfg,fw}_J10.bin} \
+            cannon/firmware/valhall-1691526.wa; do
+    [[ -s "$file" ]] || { echo "Missing input $file" >&2; exit 1; }
+done
+sha256sum -c cezanne/{fingerprint,akm}/sources.sha256
+
+# The helper builds copy and patch sources in place. Never reuse an old tree.
+if [[ -n "${OUT:-}" ]]; then
+    OUT=$(realpath -m "$OUT")
+    if [[ "$OUT" == "$PWD/kernel_device_modules-6.12/"* ]]; then
+        echo "OUT cannot be inside the vendor source tree" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$OUT")"
+    mkdir "$OUT"
+else
+    mkdir -p ../out
+    OUT=$(mktemp -d "$(realpath ../out)/j10-v4.XXXXXXXX")
+fi
+export OUT MD_OUT="$OUT/modem"
+echo "Building J10 in $OUT"
+
+# power.sh needs the vendor copy and fingerprint needs the DRM symbols.
+bash cezanne/graphics.sh
+bash cezanne/build.sh
+mv "$OUT/v4-current" "$OUT/v4-base"
+bash cezanne/spi/build.sh
+bash cezanne/fingerprint/build.sh
+bash cezanne/akm/build.sh
+bash cezanne/modem.sh
+
+# Use the SPI1 regulator and the ISEE variant built together with Goodix.
+cp "$OUT/spi067/ko/"{mt6360-regulator,j10-spi1}.ko "$OUT/ko/"
+cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
+cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
+python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
+    --peripherals --goodix --hall --modem "$MD_OUT/ko"
+(
+    cd "$OUT"
+    sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS
+    sha256sum -c SHA256SUMS
+)
+echo "Unpatched J10 v4 images in $OUT/v4-current"
