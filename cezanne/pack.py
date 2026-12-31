@@ -24,6 +24,8 @@ parser.add_argument('--fan53870', action='store_true',
                     help='Load the J10 camera regulators on I2C7')
 parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
+parser.add_argument('--scp-supply', action='store_true',
+                    help='Expose the dedicated SSHUB request for the sensor hub')
 parser.add_argument('--imx682', action='store_true',
                     help='Bind main camera pins and VCAMIO for independent sensor testing')
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
@@ -282,6 +284,9 @@ if args.peripherals:
 if args.imx682:
     from imgsensor import imgsensor_dt
     imgsensor_dt.prepare_base(dt)
+if args.scp_supply:
+    from sensors import dt as scp_dt
+    scp_dt.patch(dt)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
