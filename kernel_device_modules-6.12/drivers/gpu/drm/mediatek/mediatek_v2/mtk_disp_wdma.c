@@ -1462,7 +1462,8 @@ static int wdma_config_yuv420(struct mtk_ddp_comp *comp,
 		has_v = 0;
 	}
 
-	wdma->data->sec_set(comp, handle, sec);
+	if (wdma->data->sec_set)
+		wdma->data->sec_set(comp, handle, sec);
 
 	if (disp_mtee_cb.cb != NULL && sec) {
 		disp_mtee_cb.cb(DISP_SEC_ENABLE, 0, NULL, handle, comp, 0,
@@ -1638,6 +1639,15 @@ static void mtk_wdma_config(struct mtk_ddp_comp *comp,
 	}
 	sec = mtk_drm_fb_is_secure(comp->fb);
 
+	/* Older WDMA blocks such as MT6885 have no per-port security
+	 * selector. Reject protected buffers before queuing any writes.
+	 */
+	if (!wdma->data || (sec && !wdma->data->sec_set)) {
+		DDPPR_ERR("%s: unsupported WDMA configuration (secure=%u)\n",
+			  __func__, sec);
+		return;
+	}
+
 	addr += comp->fb->offsets[0];
 	con = wdma_fmt_convert(comp->fb->format->format);
 	DDPINFO("%s comp_id:%d fmt:0x%x, con:0x%x addr:0x%lx\n", __func__, comp->id,
@@ -1652,7 +1662,8 @@ static void mtk_wdma_config(struct mtk_ddp_comp *comp,
 	if (is_yuv(comp->fb->format->format)) {
 		if ((cfg->x + cfg->w) % 2) {
 			if (crtc_idx == 2 && comp->mtk_crtc->is_dual_pipe &&
-					wdma->data && wdma->data->is_right_wdma_comp(comp))
+					wdma->data->is_right_wdma_comp &&
+					wdma->data->is_right_wdma_comp(comp))
 				clip_w += 1;
 			else
 				clip_w -= 1;
@@ -1703,12 +1714,14 @@ static void mtk_wdma_config(struct mtk_ddp_comp *comp,
 	mtk_ddp_write(comp, comp->fb->pitches[0],
 		DISP_REG_WDMA_DST_WIN_BYTE, handle);
 
-	wdma->data->sec_set(comp, handle, sec);
+	if (wdma->data->sec_set)
+		wdma->data->sec_set(comp, handle, sec);
 
 	write_dst_addr(comp, handle, 0, addr);
 
 	if (crtc_idx == 2 && comp->mtk_crtc->is_dual_pipe &&
-		wdma->data && wdma->data->is_right_wdma_comp(comp)) {
+		wdma->data->is_right_wdma_comp &&
+		wdma->data->is_right_wdma_comp(comp)) {
 		if (comp->fb->format->format == DRM_FORMAT_YUV420 ||
 			comp->fb->format->format == DRM_FORMAT_YVU420) {
 			if ((cfg->x + cfg->w) % 2)
