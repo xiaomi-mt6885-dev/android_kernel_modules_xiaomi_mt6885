@@ -57,6 +57,7 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT, POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 	POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CURRENT_NOW, POWER_SUPPLY_PROP_VOLTAGE_NOW,
 };
 enum {
 	POWER_SUPPLY_USB_TYPE_UNKNOWN, POWER_SUPPLY_USB_TYPE_SDP,
@@ -70,7 +71,7 @@ struct mutex { bool locked; };
 struct delayed_work {};
 struct power_supply_desc {};
 struct device_node {};
-struct iio_channel {};
+struct iio_channel { int id; };
 struct regmap {};
 struct power_supply { struct mt6360_chg_info *mci; };
 struct mtk_battery { bool is_probe_done, disableGM30, bat_plug_out; };
@@ -90,7 +91,8 @@ static struct i2c_adapter adapter = {9};
 static struct i2c_client client_fake = { { NULL, &node }, &adapter, 0x35 };
 static struct power_supply psy;
 static struct device dev;
-static struct iio_channel adc;
+static struct iio_channel adc, ibus;
+static bool change_aicr;
 static unsigned long jiffies;
 static int delay_ms, events, xm_status, temp, present, health, uv, supply_err, adc_err;
 static int read_err, write_err, writes, xm_reads;
@@ -159,8 +161,10 @@ static int power_supply_get_property(struct power_supply *bat, int prop,
 }
 static int iio_read_channel_processed(struct iio_channel *ch, int *v)
 {
-	assert(ch == &adc);
-	*v = uv;
+	assert(ch == &adc || ch == &ibus);
+	*v = ch == &ibus ? 420000 : uv;
+	if (change_aicr)
+		regs[0x313] = 0;
 	if (unplug_adc)
 		regs[0x3e7] = 0;
 	return adc_err;
@@ -185,7 +189,7 @@ static int set(enum power_supply_property prop, int value)
 
 static void setup(int start, bool j10)
 {
-	state = (struct mt6360_chg_info){ .j10 = j10, .vbus = &adc, .psy = &psy,
+	state = (struct mt6360_chg_info){ .j10 = j10, .vbus = &adc, .ibus = &ibus, .psy = &psy,
 					  .dev = &dev, .vinovp = 6500000 };
 	psy.mci = dev.mci = &state;
 	memset(regs, 0, sizeof(regs));
@@ -474,8 +478,50 @@ static void check_battery_status(void)
 	puts("PASS J10 status, full, charge fault, OTG, disabled, detach, notifications and time to full");
 }
 
+static void check_input_adc(void)
+{
+	union power_supply_propval v;
+	int before;
+	const int amps = POWER_SUPPLY_PROP_CURRENT_NOW;
+	const int volts = POWER_SUPPLY_PROP_VOLTAGE_NOW;
+
+	setup(500000, true);
+	regs[0x327] = 2 << 4;
+	xm_status = 3;
+	tick(false, 0);
+	tick(true, 350);
+	before = writes;
+	uv = 4762500;
+	assert(get(volts) == uv && get(amps) == 420000);
+	assert(get(POWER_SUPPLY_PROP_CURRENT_MAX) == 500000 && before == writes);
+	adc_err = -ETIMEDOUT;
+	assert(mt6360_charger_get_property(&psy, volts, &v) == -ENODATA);
+	adc_err = 0;
+	state.ibus = NULL;
+	assert(mt6360_charger_get_property(&psy, amps, &v) == -ENODATA);
+	assert(get(volts) == uv);
+	state.ibus = &ibus;
+	assert(!set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 100000));
+	assert(!set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 1500000));
+	assert(delay_ms == 0 && get(POWER_SUPPLY_PROP_CURRENT_MAX) == 100000);
+	assert(tick(true, 0) == 500000);
+	assert(tick(true, 2000) == 500000);
+	change_aicr = true;
+	assert(mt6360_charger_get_property(&psy, amps, &v) == -ENODATA);
+	change_aicr = false;
+	unplug_adc = true;
+	assert(mt6360_charger_get_property(&psy, volts, &v) == -ENODATA);
+	assert(get(volts) == 0 && get(amps) == 0);
+	assert(!mt6360_charger_suspend(&dev));
+	assert(mt6360_charger_get_property(&psy, amps, &v) == -ENODATA);
+	setup(500000, false);
+	assert(mt6360_charger_get_property(&psy, volts, &v) == -ENODATA);
+	puts("PASS J10 live input ADC, attach changes, scaling race, SDP recheck and suspend");
+}
+
 int main(void)
 {
+	check_input_adc();
 	check_battery_status();
 	check_types();
 	check_faults();

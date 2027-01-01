@@ -158,7 +158,7 @@ struct mt6360_chg_info {
 	bool j10;
 	int last_status;
 	bool suspended;
-	struct iio_channel *vbus;
+	struct iio_channel *vbus, *ibus;
 	int user_limit_ua;
 	int applied_ua;
 	int candidate;
@@ -505,6 +505,39 @@ static int mt6360_charger_set_ieoc(struct mt6360_chg_info *mci,
 				  sel << MT6360_IEOC_SHFT);
 }
 
+/*
+ * VBUSDIV5 and IBUS are scaled to uV and uA by the MT6360 ADC. IBUS
+ * changes scale below 400 mA. Discard a conversion spanning an AICR
+ * change or detach. Never block the cable IRQ on this diagnostic read.
+ */
+static int mt6360_j10_input_sample(struct mt6360_chg_info *mci, bool ibus,
+				   union power_supply_propval *val)
+{
+	struct iio_channel *chan = ibus ? mci->ibus : mci->vbus;
+	union power_supply_propval before, after;
+	bool online;
+	int sample;
+
+	if (!mci->j10 || !chan || READ_ONCE(mci->suspended) ||
+	    mt6360_get_chrdet_ext_stat(mci, &online))
+		return -ENODATA;
+	if (!online) {
+		val->intval = 0;
+		return 0;
+	}
+	if (ibus && mt6360_charger_get_aicr(mci, &before))
+		return -ENODATA;
+	if (iio_read_channel_processed(chan, &sample) || sample < 0 ||
+	    READ_ONCE(mci->suspended) ||
+	    mt6360_get_chrdet_ext_stat(mci, &online) || !online)
+		return -ENODATA;
+	if (ibus && (mt6360_charger_get_aicr(mci, &after) ||
+		     before.intval != after.intval))
+		return -ENODATA;
+	val->intval = sample;
+	return 0;
+}
+
 static int mt6360_charger_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -537,6 +570,9 @@ static int mt6360_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
 		ret = mt6360_charger_get_max_cv(mci, val);
 		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		return mt6360_j10_input_sample(mci, psp == POWER_SUPPLY_PROP_CURRENT_NOW, val);
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		/* AICR is the programmed USB input ceiling, not battery current. */
 		ret = mt6360_charger_get_online(mci, val);
@@ -649,6 +685,11 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 		 */
 		mci->user_limit_ua = min(val->intval, J10_AC_UA);
 		ret = mt6360_j10_apply(mci, mci->applied_ua);
+		/* Re-sample on a relaxed limit instead of waiting for the
+		 * next two-second poll. All detector checks still apply.
+		 */
+		if (!ret && mci->pwr_rdy && mci->applied_ua < mci->user_limit_ua)
+			mod_delayed_work(system_wq, &mci->chrdet_work, 0);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
 		ret = mt6360_charger_set_mivr(mci, val);
@@ -700,6 +741,9 @@ static enum power_supply_property mt6360_charger_properties[] = {
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	/* Only the J10 descriptor includes these ADC channels. */
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
 };
 
 static const struct power_supply_desc mt6360_charger_desc = {
@@ -1106,7 +1150,7 @@ static int mt6360_charger_suspend(struct device *dev)
 	mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	ret = mt6360_j10_apply(mci, J10_USB_UA);
 	if (!ret)
-		mci->suspended = true;
+		WRITE_ONCE(mci->suspended, true);
 	mutex_unlock(&mci->chgdet_lock);
 	if (ret)
 		return ret;
@@ -1120,7 +1164,7 @@ static int mt6360_charger_resume(struct device *dev)
 
 	if (mci->j10) {
 		mutex_lock(&mci->chgdet_lock);
-		mci->suspended = false;
+		WRITE_ONCE(mci->suspended, false);
 		mci->retries = 0;
 		mod_delayed_work(system_wq, &mci->chrdet_work, 0);
 		mutex_unlock(&mci->chgdet_lock);
@@ -1187,6 +1231,12 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 			dev_warn(mci->dev, "VBUS ADC unavailable, keeping USB limit\n");
 			mci->vbus = NULL;
 		}
+		mci->ibus = devm_iio_channel_get(mci->dev, "ibus");
+		if (IS_ERR(mci->ibus)) {
+			if (PTR_ERR(mci->ibus) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			mci->ibus = NULL;
+		}
 	}
 
 	ret = mt6360_chg_init_setting(mci);
@@ -1194,6 +1244,8 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
 
 	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
+	if (!mci->j10)
+		mci->psy_desc.num_properties -= 2;
 	mci->psy_desc.name = dev_name(&pdev->dev);
 	charger_cfg.drv_data = mci;
 	charger_cfg.fwnode = dev_fwnode(&pdev->dev);

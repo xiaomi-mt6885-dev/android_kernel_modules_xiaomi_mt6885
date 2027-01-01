@@ -136,3 +136,21 @@ the displayed value reached 26% and the bytes changed to 60 9a 80. Build
 No RTC bytes or Android battery levels were injected. The zero and
 invalid cases have only been tested on the host. These checks do not
 measure pack aging, cycle count, charge efficiency or fast charging.
+
+## Measuring USB input
+
+The MT6360 charger exposes VBUS and IBUS as voltage_now and current_now
+in microvolts and microamps. The measurements come from VBUSDIV5 and
+IBUS on the MT6360 ADC. The input ceiling remains current_max. The
+battery's current_now measures net cell current. Check that the cable
+is present and that the input ceiling stays stable during an IBUS read.
+An invalid conversion or a changing ceiling returns ENODATA.
+
+On J10 build 086a, the PC connection was an SDP. VBUS read 4818750 uV
+(771 x 6250) with IBUS at 417500 to 420000 uA (167 to 168 x 2500)
+under the 500000 uA ceiling. Lowering input_current_limit to 100000
+gave 38000 uA (20 x 1900). Restoring the original 500000 ceiling
+restored 420000 uA in the first sample at 450 ms. Net battery current
+was still negative under the running system load. This test covers a
+PC connection only. It establishes neither DCP ramp-up nor higher-voltage
+fast charging.

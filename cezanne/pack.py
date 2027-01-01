@@ -247,8 +247,8 @@ sp.check_call(['fdtput', '-c', dt, charger])
 put(charger, 'compatible', 'mediatek,mt6360-chg')
 cells(charger, 'richtek,vinovp-microvolt', 6500000)
 cells(charger, 'phandle', 0x303)
-cells(charger, 'io-channels', 0x302, 1)
-put(charger, 'io-channel-names', 'vbus')
+cells(charger, 'io-channels', 0x302, 1, 0x302, 5)
+put(charger, 'io-channel-names', 'vbus', 'ibus')
 cells('/battery', 'charger', 0x303)
 cells('/battery', 'power-supplies', 0x303)
 # The 4.14 codec was a standalone platform device. In ACK its
@@ -348,8 +348,8 @@ for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (
     assert int(sp.check_output(['fdtget', '-t', 'x', merged, node, 'phandle']), 16) == value
 assert sp.check_output(['fdtget', '-t', 'x', merged, '/battery', 'charger']).strip() == b'303'
 assert sp.check_output(['fdtget', merged, charger, 'compatible']).strip() == b'mediatek,mt6360-chg'
-assert sp.check_output(['fdtget', '-t', 'x', merged, charger, 'io-channels']).split() == [b'302', b'1']
-assert sp.check_output(['fdtget', merged, charger, 'io-channel-names']).strip() == b'vbus'
+assert sp.check_output(['fdtget', '-t', 'x', merged, charger, 'io-channels']).split() == [b'302', b'1', b'302', b'5']
+assert sp.check_output(['fdtget', merged, charger, 'io-channel-names']).strip() == b'vbus ibus'
 assert sp.check_output(['fdtget', '-t', 'u', merged, '/battery', 'charge-full-design-microamp-hours']).strip() == b'4500000'
 for prop in ('pmic', 'memory-region', 'vcn13-supply', 'vcn18-supply', 'vcn33_1_bt-supply',
              'vcn33_1_wifi-supply', 'vcn33_2_wifi-supply'):

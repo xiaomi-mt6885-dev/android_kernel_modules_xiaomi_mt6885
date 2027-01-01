@@ -29,8 +29,9 @@ if [[ $# -gt 0 ]]; then
 	[[ " $(fdtget "$dt" / compatible) " == *" xiaomi,cezanne "* ]]
 	[[ $(fdtget "$dt" "$pmu/charger" compatible) == mediatek,mt6360-chg ]]
 	[[ $(fdtget -t i "$dt" "$pmu/charger" richtek,vinovp-microvolt) == 6500000 ]]
-	[[ $(fdtget "$dt" "$pmu/charger" io-channel-names) == vbus ]]
-	[[ $(fdtget -t x "$dt" "$pmu/charger" io-channels) == "$(fdtget -t x "$dt" "$pmu/adc" phandle) 1" ]]
+	[[ $(fdtget "$dt" "$pmu/charger" io-channel-names) == "vbus ibus" ]]
+	adc=$(fdtget -t x "$dt" "$pmu/adc" phandle)
+	[[ $(fdtget -t x "$dt" "$pmu/charger" io-channels) == "$adc 1 $adc 5" ]]
 	[[ $(fdtget "$dt" "$pmu/adc" compatible) == mediatek,mt6360-adc ]]
 	[[ $(fdtget -t s "$dt" /aliases i2c9) == "$bus" ]]
 	[[ $(fdtget -t x "$dt" "$bus" id) == 9 ]]
