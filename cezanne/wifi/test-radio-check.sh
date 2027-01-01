@@ -18,5 +18,5 @@ trap 'rmmod j10_radio_check' EXIT
 params=/sys/module/j10_radio_check/parameters
 missing=$(cat "$params/missing")
 echo "missing=$missing mpu_bound=$(cat "$params/mpu_bound")"
-dmesg | grep -F 'j10-radio:' | tail -n 10
+dmesg | grep -F 'j10-radio:' | tail -n 13
 test "$missing" = 0

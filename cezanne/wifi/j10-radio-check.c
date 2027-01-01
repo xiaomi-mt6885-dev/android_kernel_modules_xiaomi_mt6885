@@ -9,6 +9,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include "ccci_util/ccci_util_j10.h"
 #include "eccci/fsm/ap_md_mem.h"
@@ -20,7 +21,7 @@ struct span {
 
 static unsigned int missing;
 module_param(missing, uint, 0444);
-MODULE_PARM_DESC(missing, "Supply 0-4, clock 5, PMIC 6, CONSYS 7, WLAN 8, C 9, NC 10, MCIF 11, proxy 12, overlap 13");
+MODULE_PARM_DESC(missing, "Supply 0-4, clock 5, PMIC 6, CONSYS 7, WLAN 8, C 9, NC 10, MCIF 11, proxy 12, overlap 13, PMIC LDO reads 14");
 
 static bool mpu_bound;
 module_param(mpu_bound, bool, 0444);
@@ -35,6 +36,69 @@ static bool __init bound(struct device_node *node)
 		put_device(&pdev->dev);
 	of_node_put(node);
 	return ok;
+}
+
+/* MT6359P LDO configuration registers from the J10 4.14 register map.
+ * Read the ordinary CON0/CON1, OP_EN and OP_CFG registers only. The
+ * adjacent SET/CLR aliases and interrupt status registers are excluded.
+ */
+static bool __init check_ldos(struct device_node *np)
+{
+	static const struct {
+		const char *name;
+		unsigned int con0;
+	} rails[] = {
+		{"vcn18", 0x1c2e}, {"vcn13", 0x1c1c},
+		{"vcn33_1", 0x1be2}, {"vcn33_2", 0x1c08},
+	};
+	struct device_node *node = of_parse_phandle(np, "pmic", 0);
+	struct platform_device *pmic;
+	struct regmap *map;
+	unsigned int i;
+	bool valid = false;
+
+	if (!node)
+		return false;
+	if (!of_device_is_compatible(node, "mediatek,mt6359-pmic") ||
+	    !of_node_name_eq(node, "mt6359-pmic")) {
+		of_node_put(node);
+		return false;
+	}
+	pmic = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pmic)
+		return false;
+	if (!device_is_bound(&pmic->dev) || !pmic->dev.parent ||
+	    !device_is_bound(pmic->dev.parent))
+		goto out;
+	map = dev_get_regmap(pmic->dev.parent, NULL);
+	if (IS_ERR_OR_NULL(map))
+		goto out;
+
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		unsigned int base = rails[i].con0;
+		unsigned int con0, con1, en, cfg;
+		int ret;
+
+		ret = regmap_read(map, base, &con0);
+		if (!ret)
+			ret = regmap_read(map, base + 0x02, &con1);
+		if (!ret)
+			ret = regmap_read(map, base + 0x06, &en);
+		if (!ret)
+			ret = regmap_read(map, base + 0x0c, &cfg);
+		if (ret) {
+			pr_info("ldo=%s read error=%d\n", rails[i].name, ret);
+			goto out;
+		}
+		pr_info("ldo=%s sw_lp=%u mode0=%u op_en=%#x op_cfg=%#x\n",
+			rails[i].name, !!(con0 & BIT(1)), !!(con1 & BIT(10)),
+			en & 0xffff, cfg & 0xffff);
+	}
+	valid = true;
+out:
+	put_device(&pmic->dev);
+	return valid;
 }
 
 static void __init check_power(struct platform_device *pdev)
@@ -87,6 +151,8 @@ static void __init check_power(struct platform_device *pdev)
 	}
 	if (!bound(of_parse_phandle(np, "pmic", 0)))
 		missing |= BIT(6);
+	else if (!check_ldos(np))
+		missing |= BIT(14);
 	mpu_bound = bound(of_find_compatible_node(NULL, NULL, "mediatek,mt6885-emimpu"));
 }
 
