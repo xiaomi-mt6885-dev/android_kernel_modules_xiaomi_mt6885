@@ -216,3 +216,23 @@ do not independently verify pack history. The GM30 algorithm can lose
 history on reset or while offline. Neither count is a verified lifetime
 total. The diagnostic never changes a property, the saved record or
 the chip counter.
+
+## Checking cycle reporting before a v4 test
+
+Run the source check with a host GCC or Clang and UBSan. The two optional
+arguments also inspect the merged board and the actual contents of the
+v4 vendor boot image. Use the output directory from the v4 build.
+
+```sh
+CC=gcc python3 -B cezanne/charge/test-cycle.py
+CC=clang python3 -B cezanne/charge/test-cycle.py --dtb "$OUT/merged.dtb" \
+    --vendor-boot "$OUT/v4-current/vendor_boot.img"
+```
+
+The host harness compiles the cycle property case from the battery
+manager. J10 must return ENODATA without replacing the caller's value.
+Other boards retain their existing weighted gauge behavior. The image
+check verifies the kernel gauge references and RTC ordering, and scans
+the modules for the legacy reader even when linked into another module.
+It rejected the 086a battery module and accepted the 086d and 087 images.
+It cannot validate lifetime cycles or predict vendor UI behavior.
