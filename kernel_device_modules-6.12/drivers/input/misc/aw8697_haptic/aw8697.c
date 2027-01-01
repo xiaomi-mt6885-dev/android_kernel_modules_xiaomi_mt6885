@@ -2761,6 +2761,8 @@ int aw8697_parse_dt(struct device *dev, struct aw8697 *aw8697,
 		return -ENOMEM;
 
 	tmp = of_get_available_child_count(np);
+	if (j10 && tmp != aw8697->info.effect_id_boundary)
+		return dev_err_probe(dev, -EINVAL, "invalid J10 RAM effect count\n");
 	aw8697->predefined = devm_kcalloc(aw8697->dev, tmp,
 					  sizeof(*aw8697->predefined),
 					  GFP_KERNEL);
@@ -2768,13 +2770,29 @@ int aw8697_parse_dt(struct device *dev, struct aw8697 *aw8697,
 		return -ENOMEM;
 
 	aw8697->effects_count = tmp;
+	/* J10 overlays may reverse the child order. FF uploads index by ID. */
+	if (j10) {
+		for (j = 0; j < aw8697->effects_count; j++)
+			aw8697->predefined[j].id = -1;
+	}
 	for_each_available_child_of_node(np, child_node) {
-		effect = &aw8697->predefined[i++];
-		rc = of_property_read_u32(child_node, "mtk,effect-id",
-					  &effect->id);
-		if (rc != 0)
-			aw_info("%s Read mtk,effect-id failed\n", __func__);
+		u32 id = 0;
 
+		rc = of_property_read_u32(child_node, "mtk,effect-id", &id);
+		if (j10) {
+			if (rc || id >= aw8697->effects_count ||
+			    aw8697->predefined[id].id != -1) {
+				of_node_put(child_node);
+				return dev_err_probe(dev, -EINVAL,
+						     "invalid or duplicate J10 RAM effect ID\n");
+			}
+			effect = &aw8697->predefined[id];
+		} else {
+			effect = &aw8697->predefined[i++];
+			if (rc)
+				aw_info("%s Read mtk,effect-id failed\n", __func__);
+		}
+		effect->id = id;
 
 		effect->vmax_mv = config->vmax_mv;
 		rc = of_property_read_u32(child_node, "mtk,wf-vmax-mv", &tmp);
@@ -2922,19 +2940,15 @@ int aw8697_haptics_upload_effect(struct input_dev *dev,
 	aw_dbg("%s: effect->type=0x%x,FF_CONSTANT=0x%x,FF_PERIODIC=0x%x\n",
 		__func__, effect->type, FF_CONSTANT, FF_PERIODIC);
 	aw8697->effect_type = effect->type;
-	 mutex_lock(&aw8697->lock);
-	 while (atomic_read(&aw8697->exit_in_rtp_loop)) {
-		aw_info("%s  goint to waiting rtp  exit\n", __func__);
+	mutex_lock(&aw8697->lock);
+	while (atomic_read(&aw8697->exit_in_rtp_loop)) {
 		mutex_unlock(&aw8697->lock);
-		ret = wait_event_interruptible(aw8697->stop_wait_q, atomic_read(&aw8697->exit_in_rtp_loop) == 0);
-		aw_info("%s  wakeup\n", __func__);
-		if (ret == -ERESTARTSYS) {
-			mutex_unlock(&aw8697->lock);
-			aw_err("%s wake up by signal return erro\n", __func__);
+		ret = wait_event_interruptible(aw8697->stop_wait_q,
+				!atomic_read(&aw8697->exit_in_rtp_loop));
+		if (ret)
 			return ret;
-		 }
-		 mutex_lock(&aw8697->lock);
-	 }
+		mutex_lock(&aw8697->lock);
+	}
 
 	if (aw8697->effect_type == FF_CONSTANT) {
 		aw_dbg("%s: effect_type is  FF_CONSTANT!\n", __func__);
