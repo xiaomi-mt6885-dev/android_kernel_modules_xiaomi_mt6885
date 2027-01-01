@@ -1096,6 +1096,37 @@ static int bm_update_psy_property(struct mtk_battery *gm, enum bm_psy_prop prop)
 	return ret_val;
 }
 
+/* Quse is the current temperature/voltage profile after the gauge's
+ * aging adjustment. Keep it separate from the rated design capacity.
+ */
+static int j10_quse(struct mtk_battery *gm)
+{
+	int q;
+
+	if (!gm || !gm->is_probe_done || gm->disableGM30 ||
+	    gm->bat_plug_out || !gm->algo.active)
+		return -ENODATA;
+	q = READ_ONCE(gm->algo.quse_tb1);
+	if (q <= 0 || q > INT_MAX / 100)
+		return -ENODATA;
+	return q;
+}
+
+/* Convert 0.1 mAh and UI SOC in 0.01% into microamp-hours. */
+static int j10_charge_uah(struct mtk_battery *gm, bool full, int *uah)
+{
+	int q = j10_quse(gm);
+	int soc;
+
+	if (q < 0)
+		return q;
+	soc = full ? 10000 : READ_ONCE(gm->algo.ui_soc);
+	if (soc < 0 || soc > 10000)
+		return -ENODATA;
+	*uah = div_s64((s64)q * soc + 50, 100);
+	return 0;
+}
+
 /* J10 reports the charger state to Android. A USB host can power the
  * system while the cell briefly supplies peak load. Keep the signed net
  * current separate, and use it only for the time-to-full estimate.
@@ -1182,6 +1213,11 @@ static int bs_psy_get_property(struct power_supply *psy,
 		val->intval = bs_data->bat_technology;
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT: //sum(cycle * qmax) / sum(qmax)
+		/* The J10 kernel gauge has no persisted full-cycle history.
+		 * Its per-boot accumulator cannot report the pack lifetime.
+		 */
+		if (of_machine_is_compatible("xiaomi,cezanne"))
+			return -ENODATA;
 		if (bm->gm1 != NULL)
 			if(!bm->gm1->bat_plug_out) {
 				cycle += (bm->gm1->bat_cycle + 1) *
@@ -1236,6 +1272,8 @@ static int bs_psy_get_property(struct power_supply *psy,
 		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		if (of_machine_is_compatible("xiaomi,cezanne"))
+			return j10_charge_uah(bm->gm1, true, &val->intval);
 
 		if (bm->gm1 != NULL)
 			if(!bm->gm1->bat_plug_out)
@@ -1248,6 +1286,8 @@ static int bs_psy_get_property(struct power_supply *psy,
 		ret = 0;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		if (of_machine_is_compatible("xiaomi,cezanne"))
+			return j10_charge_uah(bm->gm1, false, &val->intval);
 
 		if (bm->gm1 != NULL)
 			if(!bm->gm1->bat_plug_out)
@@ -1316,7 +1356,7 @@ static int bs_psy_get_property(struct power_supply *psy,
 				val->intval = 0;
 				break;
 			}
-			qmax = bm_update_psy_property(bm->gm1, QMAX_DESIGN);
+			qmax = j10_quse(bm->gm1);
 			val->intval = j10_seconds_to_full(bs_data->bat_capacity, qmax, curr_avg);
 			break;
 		}
@@ -1562,7 +1602,8 @@ void bm_battery_service_init(struct mtk_battery_manager *bm)
 	bs_data->bat_status = POWER_SUPPLY_STATUS_DISCHARGING,
 	bs_data->bat_health = POWER_SUPPLY_HEALTH_GOOD,
 	bs_data->bat_present = 1,
-	bs_data->bat_technology = POWER_SUPPLY_TECHNOLOGY_LION,
+	bs_data->bat_technology = of_machine_is_compatible("xiaomi,cezanne") ?
+		POWER_SUPPLY_TECHNOLOGY_LIPO : POWER_SUPPLY_TECHNOLOGY_LION,
 	bs_data->bat_capacity = -1,
 	bs_data->bat_batt_vol = 0,
 	bs_data->bat_batt_temp = 0,

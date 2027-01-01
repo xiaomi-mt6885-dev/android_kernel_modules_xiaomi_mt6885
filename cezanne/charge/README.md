@@ -45,8 +45,9 @@ event for charge termination, faults and recovery even with stable VBUS.
 The fuel gauge reports signed net current separately. A USB host may
 supply less power than the system consumes. Check current_avg and the raw
 CAR accumulator to measure the difference. When the average is zero or
-negative, time_to_full_now is zero. Android charge_counter still follows
-integer capacity, so it cannot resolve short intervals.
+negative, time_to_full_now is zero. Android charge_counter follows the
+gauge UI estimate with 0.01% resolution. Use raw CAR for short intervals
+between battery algorithm updates.
 
 ## Hardware acceptance
 
@@ -136,6 +137,34 @@ the displayed value reached 26% and the bytes changed to 60 9a 80. Build
 No RTC bytes or Android battery levels were injected. The zero and
 invalid cases have only been tested on the host. These checks do not
 measure pack aging, cycle count, charge efficiency or fast charging.
+
+## Usable charge and battery type
+
+Run `CC=gcc bash cezanne/charge/test-pack.sh /path/to/merged.dtb` and
+repeat with Clang. The optional DTB identifies the board. The replay
+checks 1001 effective capacities at all 10001 UI values and rejects
+unavailable or invalid gauge data. J10 reports Li-poly throughout
+updates, matching the battery type in the J10 board driver.
+
+The DS28E16 page 2 result of 512 on this phone has no independent
+lifetime history to validate it. Both kernels used the same conversion
+and a valid CRC checks only the transfer. The kernel gauge accumulates
+discharge starting at boot, so the J10 battery returns ENODATA for
+cycle_count. No persistent pack or calibration data is changed.
+
+The gauge's temperature-dependent Quse in
+0.1 mAh supplies charge_full and time_to_full_now. charge_counter scales
+that estimate by the unrounded UI percentage. The design rating remains
+4500000 microamp-hours. The kernel gauge starts with a unity aging
+factor. Its usable charge estimate can differ from 4.14. It does not
+establish long-term wear or restore a learned aging model.
+
+On 086c the RTC and Android both kept 21% across the 086a reboot.
+With CON0 at 31% the usable charge was 4400900 microamp-hours, the
+remaining charge was 924189 microamp-hours and the design rating stayed
+at 4500000 microamp-hours. Android read the same remaining charge and
+Li-poly chemistry after startup. The battery uevent omitted cycle count
+and direct reads returned ENODATA. The vendor cache remained unchanged.
 
 ## Measuring USB input
 
