@@ -2917,27 +2917,46 @@ static int reset_set(struct mtk_battery *gm,
 	struct mtk_battery_sysfs_field_info *attr,
 	int val)
 {
-	int car;
+	bool j10 = of_machine_is_compatible("xiaomi,cezanne");
+	int car, ret = 0;
 
 	if (gm->disableGM30)
 		return 0;
 
 	/* must handle sw_ncar before reset car */
 	fg_sw_bat_cycle_accu(gm);
-	gm->bat_cycle_car = 0;
-	car = gauge_get_int_property(gm, GAUGE_PROP_COULOMB);
-	gm->log.car_diff += car;
-
-	bm_err(gm, "%s car:%d\n",
-		__func__, car);
+	if (j10) {
+		/* No cycle sample may straddle the hardware CAR reset. */
+		mutex_lock(&gm->ops_lock);
+		gm->j10_cycle_car_valid = false;
+		ret = gauge_get_property(gm, GAUGE_PROP_COULOMB, &car);
+	} else {
+		gm->bat_cycle_car = 0;
+		car = gauge_get_int_property(gm, GAUGE_PROP_COULOMB);
+	}
+	if (!ret) {
+		gm->log.car_diff += car;
+		bm_err(gm, "%s car:%d\n", __func__, car);
+	}
 
 	gauge_coulomb_before_reset(gm);
 	gauge_set_property(gm, GAUGE_PROP_RESET, 0);
 	gauge_coulomb_after_reset(gm);
 
-	gm->sw_iavg_time = ktime_get_boottime();
-	gm->sw_iavg_car = gauge_get_int_property(gm, GAUGE_PROP_COULOMB);
-	gm->bat_cycle_car = 0;
+	if (j10) {
+		/* Read the new origin. A failed reset or read cannot imply zero. */
+		if (!gauge_get_property(gm, GAUGE_PROP_COULOMB, &car)) {
+			gm->sw_iavg_time = ktime_get_boottime();
+			gm->sw_iavg_car = car;
+			gm->bat_cycle_car = car;
+			gm->j10_cycle_car_valid = true;
+		}
+		mutex_unlock(&gm->ops_lock);
+	} else {
+		gm->sw_iavg_time = ktime_get_boottime();
+		gm->sw_iavg_car = gauge_get_int_property(gm, GAUGE_PROP_COULOMB);
+		gm->bat_cycle_car = 0;
+	}
 
 	return 0;
 }

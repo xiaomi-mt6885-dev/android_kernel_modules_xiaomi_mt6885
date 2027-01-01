@@ -4,6 +4,7 @@
  * Author Wy Chuang<wy.chuang@mediatek.com>
  */
 
+#include <linux/of.h>
 #include <linux/netlink.h>	/* netlink */
 #ifdef CONFIG_OF
 #include <linux/of_fdt.h>	/*of_dt API*/
@@ -5457,10 +5458,48 @@ static irqreturn_t zcv_irq(int irq, void *data)
 /* ============================================================ */
 /* battery cycle interrupt handler */
 /* ============================================================ */
+/*
+ * GM30 can retain a signed CAR across a warm boot. As on Cannon, start
+ * with that value, not zero. This software discharge total is independent
+ * of the PMIC's negative NCAR and the saved GM30 cycle count.
+ */
+static void j10_cycle_car_sample(struct mtk_battery *gm, bool boot)
+{
+	int car, prev, ncar;
+	s64 discharge;
+
+	mutex_lock(&gm->ops_lock);
+	if (gauge_get_property(gm, GAUGE_PROP_COULOMB, &car))
+		goto out;
+
+	prev = gm->j10_cycle_car_valid ? gm->bat_cycle_car : car;
+	ncar = gm->bat_cycle_ncar;
+	discharge = (s64)prev - car;
+	if (discharge > 0)
+		gm->bat_cycle_ncar = min_t(s64, ncar + discharge, INT_MAX);
+	gm->bat_cycle_car = car;
+	gm->j10_cycle_car_valid = true;
+
+	/* Keep the normal HW_INFO refresh out of the boot IRQ setup. */
+	if (!boot) {
+		gauge_set_property(gm, GAUGE_PROP_HW_INFO, 0);
+		bm_debug(gm, "[%s] car:%d->%d sw_ncar:%d->%d hw_ncar:%d\n",
+			__func__, prev, car, ncar, gm->bat_cycle_ncar,
+			gm->gauge->fg_hw_info.ncar);
+	}
+out:
+	mutex_unlock(&gm->ops_lock);
+}
+
 void fg_sw_bat_cycle_accu(struct mtk_battery *gm)
 {
 	int diff_car = 0, tmp_car = 0, tmp_ncar = 0, tmp_thr = 0;
 	int fg_coulomb = 0, gauge_version;
+
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		j10_cycle_car_sample(gm, false);
+		return;
+	}
 
 	fg_coulomb = gauge_get_int_property(gm, GAUGE_PROP_COULOMB);
 	tmp_car = gm->bat_cycle_car;
@@ -6091,6 +6130,9 @@ int mtk_battery_daemon_init(struct platform_device *pdev)
 	}
 
 	if (hw_version >= GAUGE_HW_V2000) {
+		if (of_machine_is_compatible("xiaomi,cezanne"))
+			j10_cycle_car_sample(gm, true);
+
 		ret |= devm_request_threaded_irq(&gm->gauge->pdev->dev,
 		gm->gauge->irq_no[BAT_PLUGOUT_IRQ],
 		NULL, bat_plugout_irq,

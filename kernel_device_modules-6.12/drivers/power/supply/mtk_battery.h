@@ -1270,6 +1270,7 @@ struct mtk_battery {
 
 	/* battery cycle */
 	bool is_reset_battery_cycle;
+	bool j10_cycle_car_valid;
 	int bat_cycle;
 	int bat_cycle_thr;
 	int bat_cycle_car;

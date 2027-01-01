@@ -134,28 +134,27 @@ static int mv_to_reg_12_temp_value(struct mtk_gauge *gauge, signed int _reg)
 	return ret;
 }
 
-static void pre_gauge_update(struct mtk_gauge *gauge)
+/* Callers must release READ_PRE even if the latch timed out. */
+static int pre_gauge_update(struct mtk_gauge *gauge)
 {
-	int m = 0;
-	unsigned int reg_val = 0;
+	int m, ret;
+	unsigned int reg_val;
 
-	regmap_update_bits(gauge->regmap,
+	ret = regmap_update_bits(gauge->regmap,
 		PMIC_FG_SW_READ_PRE_ADDR,
 		PMIC_FG_SW_READ_PRE_MASK << PMIC_FG_SW_READ_PRE_SHIFT,
 		1 << PMIC_FG_SW_READ_PRE_SHIFT);
-	do {
-		m++;
-		if (m > 1000) {
-			bm_err(gauge->gm, "[%s] gauge_update_polling timeout 1!\r\n",
-				__func__);
-			break;
-		}
-		regmap_read(gauge->regmap, PMIC_FG_LATCHDATA_ST_ADDR, &reg_val);
-		reg_val =
-			(reg_val & (PMIC_FG_LATCHDATA_ST_MASK
-			<< PMIC_FG_LATCHDATA_ST_SHIFT))
-			>> PMIC_FG_LATCHDATA_ST_SHIFT;
-	} while (reg_val == 0);
+	if (ret)
+		return ret;
+	for (m = 0; m < 1000; m++) {
+		ret = regmap_read(gauge->regmap, PMIC_FG_LATCHDATA_ST_ADDR, &reg_val);
+		if (ret)
+			return ret;
+		if (reg_val & (PMIC_FG_LATCHDATA_ST_MASK << PMIC_FG_LATCHDATA_ST_SHIFT))
+			return 0;
+	}
+	bm_err(gauge->gm, "[%s] gauge_update_polling timeout 1!\r\n", __func__);
+	return -ETIMEDOUT;
 }
 
 void disable_all_irq(struct mtk_battery *gm)
@@ -174,38 +173,42 @@ void disable_all_irq(struct mtk_battery *gm)
 	disable_gauge_irq(gm->gauge, BAT_TMP_L_IRQ);
 }
 
-static void post_gauge_update(struct mtk_gauge *gauge)
+static int post_gauge_update(struct mtk_gauge *gauge)
 {
-	int m = 0;
+	int m, ret, err;
 	unsigned int reg_val;
 
-	regmap_update_bits(gauge->regmap,
+	/* Attempt every release step and keep the first failure. */
+	ret = regmap_update_bits(gauge->regmap,
 		PMIC_FG_SW_CLEAR_ADDR,
 		PMIC_FG_SW_CLEAR_MASK << PMIC_FG_SW_CLEAR_SHIFT,
 		1 << PMIC_FG_SW_CLEAR_SHIFT);
-	regmap_update_bits(gauge->regmap,
+	err = regmap_update_bits(gauge->regmap,
 		PMIC_FG_SW_READ_PRE_ADDR,
-		PMIC_FG_SW_READ_PRE_MASK << PMIC_FG_SW_READ_PRE_SHIFT,
-		0 << PMIC_FG_SW_READ_PRE_SHIFT);
+		PMIC_FG_SW_READ_PRE_MASK << PMIC_FG_SW_READ_PRE_SHIFT, 0);
+	if (!ret)
+		ret = err;
 
-	do {
-		m++;
-		if (m > 1000) {
-			bm_err(gauge->gm, "[%s] gauge_update_polling timeout 2!\r\n",
-				__func__);
+	for (m = 0; m < 1000; m++) {
+		err = regmap_read(gauge->regmap, PMIC_FG_LATCHDATA_ST_ADDR, &reg_val);
+		if (err) {
+			if (!ret)
+				ret = err;
 			break;
 		}
-		regmap_read(gauge->regmap, PMIC_FG_LATCHDATA_ST_ADDR, &reg_val);
-		reg_val =
-			(reg_val & (PMIC_FG_LATCHDATA_ST_MASK
-			<< PMIC_FG_LATCHDATA_ST_SHIFT))
-			>> PMIC_FG_LATCHDATA_ST_SHIFT;
-	} while (reg_val != 0);
+		if (!(reg_val & (PMIC_FG_LATCHDATA_ST_MASK << PMIC_FG_LATCHDATA_ST_SHIFT)))
+			break;
+	}
+	if (m == 1000) {
+		bm_err(gauge->gm, "[%s] gauge_update_polling timeout 2!\r\n", __func__);
+		if (!ret)
+			ret = -ETIMEDOUT;
+	}
 
-	regmap_update_bits(gauge->regmap,
+	err = regmap_update_bits(gauge->regmap,
 		PMIC_FG_SW_CLEAR_ADDR,
-		PMIC_FG_SW_CLEAR_MASK << PMIC_FG_SW_CLEAR_SHIFT,
-		0 << PMIC_FG_SW_CLEAR_SHIFT);
+		PMIC_FG_SW_CLEAR_MASK << PMIC_FG_SW_CLEAR_SHIFT, 0);
+	return ret ? ret : err;
 }
 
 static int mv_to_reg_12_value(struct mtk_gauge *gauge,
@@ -1449,6 +1452,29 @@ static signed int fg_set_iavg_intr(struct mtk_gauge *gauge_dev, void *data)
 	return 0;
 }
 
+/* CAR and NCAR use the same one's-complement format and 0.1 mAh units. */
+static int j10_decode_car(u32 raw, int r_fg, int tune, int *val)
+{
+	bool negative = raw & BIT(31);
+	s64 charge = negative ? ~raw : raw;
+
+	if (r_fg <= 0 || tune <= 0)
+		return -EINVAL;
+	/* The sign bit alone is ambiguous in the vendor decoder. */
+	if (raw == BIT(31))
+		return -ERANGE;
+
+	/* Round the uncalibrated magnitude, then truncate at each trim. */
+	charge = div_s64(charge * UNIT_CHARGE + 50000, 100000);
+	charge = div_s64(charge * DEFAULT_R_FG, r_fg);
+	charge = div_s64(charge * tune, 1000);
+	if (charge > INT_MAX)
+		return -ERANGE;
+
+	*val = negative ? -charge : charge;
+	return 0;
+}
+
 void read_fg_hw_info_ncar(struct mtk_gauge *gauge_dev)
 {
 	unsigned int uvalue32_NCAR = 0;
@@ -1537,22 +1563,29 @@ static int coulomb_get(struct mtk_gauge *gauge,
 	long long temp_value = 0;
 	int r_fg_value;
 	int car_tune_value;
+	int ret, low, high, release;
 
 	r_fg_value = gauge->hw_status.r_fg_value;
 	car_tune_value = gauge->gm->fg_cust_data.car_tune_value;
-	pre_gauge_update(gauge);
+	ret = pre_gauge_update(gauge);
 
-	regmap_read(gauge->regmap, PMIC_FG_CAR_15_00_ADDR, &temp_car_15_0);
+	low = regmap_read(gauge->regmap, PMIC_FG_CAR_15_00_ADDR, &temp_car_15_0);
 	temp_car_15_0 =	(temp_car_15_0 &
 		(PMIC_FG_CAR_15_00_MASK << PMIC_FG_CAR_15_00_SHIFT))
 		>> PMIC_FG_CAR_15_00_SHIFT;
 
-	regmap_read(gauge->regmap, PMIC_FG_CAR_31_16_ADDR, &temp_car_31_16);
+	high = regmap_read(gauge->regmap, PMIC_FG_CAR_31_16_ADDR, &temp_car_31_16);
 	temp_car_31_16 = (temp_car_31_16 &
 		(PMIC_FG_CAR_31_16_MASK << PMIC_FG_CAR_31_16_SHIFT))
 		>> PMIC_FG_CAR_31_16_SHIFT;
 
-	post_gauge_update(gauge);
+	release = post_gauge_update(gauge);
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		if (ret || low || high || release)
+			return ret ?: low ?: high ?: release;
+		return j10_decode_car(temp_car_15_0 | (temp_car_31_16 << 16),
+				      r_fg_value, car_tune_value, val);
+	}
 
 	uvalue32_car = temp_car_15_0 & 0xffff;
 	uvalue32_car |= (temp_car_31_16 & 0x7fff) << 16;

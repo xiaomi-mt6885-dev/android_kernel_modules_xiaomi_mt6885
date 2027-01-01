@@ -267,3 +267,16 @@ bash build.sh "$d/mtk_battery.o" "$d/mtk_battery_core.o"
 Both objects compiled with the J10 user defconfig. No image was flashed.
 The installed 4.14 kernel identifies as 8adaba0b0ad8, a different revision.
 This patch is separate from the ACK build.
+
+## Signed discharge across a warm restart
+
+The MT6359P may retain a negative CAR. Seed the J10 software accumulator
+from the first successful reading, as in Cannon's GM30 initialization.
+Keep zero as a valid origin. After a CAR reset, sample the new origin
+again. Latch, register and trim errors cannot establish an origin.
+
+Run `CC=gcc bash cezanne/charge/test-car.sh` and repeat with Clang.
+The 086a replay starts at -1212 and resets before -221, -441 and -662.
+The total reaches 66.2 mAh, excluding the 121.2 mAh from before boot.
+The test also injects I/O faults and checks the legacy paths. This
+accumulator is separate from hardware NCAR and completed GM30 cycles.
