@@ -24,6 +24,9 @@
 #include "mtk_drm_drv.h"
 #include "mtk_drm_gem.h"
 #include "mtk_drm_trace.h"
+#include "mtk_j10_snapshot.h"
+#include <drm/drm_drv.h>
+#include <drm/drm_modeset_lock.h>
 
 /************************* log*********************/
 static bool mtk_fence_on;
@@ -321,11 +324,143 @@ unsigned int mtk_query_frm_seq_by_addr(unsigned int session_id,
 	return frm_seq;
 }
 
+/* Lookup only. _get_session_sync_info() would create missing timelines. */
+static int mtk_fence_snapshot_primary(char *buf, int at, unsigned int session_id)
+{
+	struct mtk_fence_session_sync_info *session = NULL;
+	struct {
+		u64 context;
+		u32 value, timeline_idx, fence_idx;
+		bool busy, valid;
+	} snap[MTK_TIMELINE_PRIMARY_PRESENT_TIMELINE_ID + 1] = {};
+	unsigned int i;
+
+	if (MTK_SESSION_TYPE(session_id) != MTK_SESSION_PRIMARY)
+		return at + sysfs_emit_at(buf, at, "session=absent\n");
+	if (!mutex_trylock(&_disp_fence_mutex))
+		return at + sysfs_emit_at(buf, at, "session=busy\n");
+	for (i = 0; i < ARRAY_SIZE(_mtk_fence_context); i++) {
+		if (_mtk_fence_context[i].session_id == session_id) {
+			session = &_mtk_fence_context[i];
+			break;
+		}
+	}
+	if (!session) {
+		mutex_unlock(&_disp_fence_mutex);
+		return at + sysfs_emit_at(buf, at, "session=%#x missing\n", session_id);
+	}
+
+	/* sync_lock serializes both the index updates and timeline increments. */
+	for (i = 0; i < ARRAY_SIZE(snap); i++) {
+		struct mtk_fence_info *layer = &session->session_layer_info[i];
+
+		if (!layer->inited || !layer->timeline)
+			continue;
+		if (!mutex_trylock(&layer->sync_lock)) {
+			snap[i].busy = true;
+			continue;
+		}
+		snap[i].context = layer->timeline->context;
+		snap[i].value = layer->timeline->value;
+		snap[i].timeline_idx = layer->timeline_idx;
+		snap[i].fence_idx = layer->fence_idx;
+		snap[i].valid = true;
+		mutex_unlock(&layer->sync_lock);
+	}
+	mutex_unlock(&_disp_fence_mutex);
+
+	at += sysfs_emit_at(buf, at, "session=%#x present_id=%u\n", session_id,
+			    MTK_TIMELINE_PRIMARY_PRESENT_TIMELINE_ID);
+	for (i = 0; i < ARRAY_SIZE(snap); i++) {
+		if (!snap[i].valid) {
+			at += sysfs_emit_at(buf, at, "layer=%u %s\n", i,
+					    snap[i].busy ? "busy" : "absent");
+			continue;
+		}
+		at += sysfs_emit_at(buf, at,
+				    "layer=%u context=%llu value=%u timeline_idx=%u fence_idx=%u\n",
+				    i, snap[i].context, snap[i].value,
+				    snap[i].timeline_idx, snap[i].fence_idx);
+	}
+	return at;
+}
+
+/*
+ * Sample the live state only on demand. The connector group drains before
+ * KMS teardown. Never wait for the very commit we are diagnosing.
+ */
+ssize_t mtk_j10_drm_snapshot(struct drm_connector *conn, char *buf)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct mtk_drm_private *priv;
+	struct drm_crtc *crtc;
+	const u32 *gce;
+	int idx, len = -ENODEV;
+	unsigned int i;
+
+	if (!drm_dev_enter(conn->dev, &idx))
+		return -ENODEV;
+	priv = conn->dev->dev_private;
+	crtc = priv->crtc[0];
+	if (!crtc || drm_crtc_index(crtc) || priv->data->mmsys_id != MMSYS_MT6885)
+		goto out;
+
+	len = sysfs_emit(buf, "mono_ns=%llu crtc_present=%u crtc_rel_present=%u\n",
+			 ktime_get_ns(), atomic_read(&priv->crtc_present[0]),
+			 atomic_read(&priv->crtc_rel_present[0]));
+	drm_modeset_acquire_init(&ctx, 0);
+	ctx.trylock_only = true;
+	if (drm_modeset_lock(&crtc->mutex, &ctx)) {
+		len += sysfs_emit_at(buf, len, "plane_mask=busy\n");
+	} else {
+		if (crtc->state) {
+			struct mtk_crtc_state *state = to_mtk_crtc_state(crtc->state);
+
+			len += sysfs_emit_at(buf, len, "plane_mask=%#x active=%d fps=%d\n",
+					     crtc->state->plane_mask, crtc->state->active,
+					     drm_mode_vrefresh(&crtc->state->mode));
+			/* Compare the commit/retrigger index with the swapped state. */
+			len += sysfs_emit_at(buf, len,
+					     "cur_present=%u state_present=%llu doze=%llu doze_changed=%d\n",
+					     READ_ONCE(to_mtk_crtc(crtc)->cur_present_fence_idx),
+					     state->prop_val[CRTC_PROP_PRES_FENCE_IDX],
+					     state->prop_val[CRTC_PROP_DOZE_ACTIVE], state->doze_changed);
+		} else {
+			len += sysfs_emit_at(buf, len, "plane_mask=absent\n");
+		}
+		/* trylock_only never adds this lock to ctx.locked. */
+		drm_modeset_unlock(&crtc->mutex);
+	}
+	drm_modeset_acquire_fini(&ctx);
+
+	/* MT6885 stores these slots in coherent RAM for the CRTC lifetime. */
+	gce = to_mtk_crtc(crtc)->gce_obj.buf.va_base;
+	if (gce) {
+		len += sysfs_emit_at(buf, len, "gce_present=%u\n",
+				     READ_ONCE(gce[DISP_SLOT_PRESENT_FENCE(0) / sizeof(*gce)]));
+		for (i = 0; i < MTK_PLANE_INPUT_LAYER_COUNT; i++) {
+			u32 cfg = DISP_SLOT_CUR_CONFIG_FENCE(i) / sizeof(*gce);
+			u32 sub = DISP_SLOT_SUBTRACTOR_WHEN_FREE(i) / sizeof(*gce);
+
+			len += sysfs_emit_at(buf, len, "gce_layer=%u cfg=%u sub=%u\n",
+					     i, READ_ONCE(gce[cfg]), READ_ONCE(gce[sub]) & 0xffff);
+		}
+	} else {
+		len += sysfs_emit_at(buf, len, "gce=absent\n");
+	}
+	len = mtk_fence_snapshot_primary(buf, len, READ_ONCE(priv->session_id[0]));
+	len += sysfs_emit_at(buf, len, "end_mono_ns=%llu\n", ktime_get_ns());
+out:
+	drm_dev_exit(idx);
+	return len;
+}
 int mtk_fence_init(void)
 {
 	int i = 0;
 	struct mtk_fence_session_sync_info *session_info = NULL;
 
+	/* Component bind can publish the connector before probe finishes. */
+	mutex_lock(&_disp_fence_mutex);
 	memset((void *)&_mtk_fence_context, 0, sizeof(_mtk_fence_context));
 	/* for (i = 0; i < ARRAY_SIZE(_mtk_fence_context) /
 	 * sizeof(_mtk_fence_context[0]); i++) {
@@ -334,6 +469,7 @@ int mtk_fence_init(void)
 		session_info = &_mtk_fence_context[i];
 		session_info->session_id = 0xffffffff;
 	}
+	mutex_unlock(&_disp_fence_mutex);
 
 	return 0;
 }

@@ -51,6 +51,7 @@
 
 #include "mtk_drm_crtc.h"
 #include "mtk_drm_drv.h"
+#include "mtk_j10_snapshot.h"
 #include "mtk_drm_helper.h"
 #include "mtk_mipi_tx.h"
 #include "mtk_dump.h"
@@ -7140,7 +7141,15 @@ static ssize_t panel_info_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(panel_info);
 
+static ssize_t j10_drm_snapshot_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return mtk_j10_drm_snapshot(dev_get_drvdata(dev), buf);
+}
+static DEVICE_ATTR_ADMIN_RO(j10_drm_snapshot);
+
 static struct attribute *j10_connector_attrs[] = {
+	&dev_attr_j10_drm_snapshot.attr,
 	&dev_attr_panel_info.attr,
 	&dev_attr_brightness_clone.attr,
 	NULL,

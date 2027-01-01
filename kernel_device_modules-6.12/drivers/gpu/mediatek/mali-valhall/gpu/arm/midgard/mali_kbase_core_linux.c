@@ -5309,7 +5309,167 @@ static struct attribute *kbase_scheduling_attrs[] = {
 	NULL
 };
 
+#if !MALI_USE_CSF && defined(CONFIG_GPU_MT6885) && defined(CONFIG_SYNC_FILE)
+#include <linux/dma-fence-array.h>
+#include "mali_kbase_fence.h"
+
+/*
+ * J10's production configuration has no per-context atoms debugfs. Take
+ * a bounded snapshot on demand, without scheduling work or polling fence
+ * status (the latter can signal a fence). Never expose buffer addresses.
+ */
+struct j10_jm_sample {
+	struct dma_fence *fence;
+	pid_t pid;
+	u32 ctx, req;
+	int atom, dep[2], count;
+	unsigned int state, rb;
+};
+
+static int j10_jm_fence(char *buf, int off, struct dma_fence *head)
+{
+	struct dma_fence_array *array = to_dma_fence_array(head);
+	struct dma_fence *f = head;
+	unsigned int i, member = 0;
+	const char *driver = "-", *timeline = "-";
+	bool done;
+
+	/* The sample's reference to the head also pins any array members. */
+	if (array && !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &head->flags)) {
+		for (i = 0; i < min(array->num_fences, 32U); i++) {
+			if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &array->fences[i]->flags))
+				continue;
+			f = array->fences[i];
+			member = i + 1;
+			break;
+		}
+	}
+
+	/* Honor the lifetime rules of dma_fence_driver_name() on this GKI. */
+	rcu_read_lock();
+	done = test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &f->flags);
+	if (!done) {
+		driver = f->ops->get_driver_name(f);
+		timeline = f->ops->get_timeline_name(f);
+	}
+	off += sysfs_emit_at(buf, off,
+			     " head=%llu:%llu member=%u/%u src=%.24s/%.24s id=%llu:%llu done=%u partial=%u",
+			     head->context, head->seqno, member, array ? array->num_fences : 0,
+			     driver, timeline, f->context, f->seqno, done,
+			     array && !member && !done && array->num_fences > 32);
+	rcu_read_unlock();
+	return off;
+}
+
+static ssize_t j10_jm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct kbase_device *kbdev = to_kbase_device(dev);
+	struct kbase_context *kctx;
+	struct j10_jm_sample *s;
+	unsigned int n = 0, busy = 0, hw_busy = 0, seen = 0, i;
+	bool ctx_capped = false;
+	u64 start = ktime_get_ns();
+	const unsigned int limit = 32;
+	int off;
+
+	if (!kbdev)
+		return -ENODEV;
+	s = kcalloc(limit, sizeof(*s), GFP_NOWAIT);
+	if (!s)
+		return -ENOMEM;
+	if (!mutex_trylock(&kbdev->kctx_list_lock)) {
+		kfree(s);
+		return -EAGAIN;
+	}
+
+	list_for_each_entry(kctx, &kbdev->kctx_list, kctx_list_link) {
+		unsigned long flags;
+
+		if (seen == 128) {
+			ctx_capped = true;
+			break;
+		}
+		seen++;
+		if (!mutex_trylock(&kctx->jctx.lock)) {
+			busy++;
+			continue;
+		}
+		/* Same atom locking as kbasep_jd_debugfs_atoms_show(). */
+		if (!spin_trylock_irqsave(&kbdev->hwaccess_lock, flags)) {
+			mutex_unlock(&kctx->jctx.lock);
+			hw_busy++;
+			continue;
+		}
+		for (i = 0; i < BASE_JD_ATOM_COUNT && n < limit; i++) {
+			struct kbase_jd_atom *a = &kctx->jctx.atoms[i];
+			unsigned int j;
+
+			if (a->status == KBASE_JD_ATOM_STATE_UNUSED ||
+			    a->status == KBASE_JD_ATOM_STATE_COMPLETED)
+				continue;
+			s[n].pid = kctx->tgid;
+			s[n].ctx = kctx->id;
+			s[n].atom = i;
+			s[n].req = a->core_req;
+			s[n].state = a->status;
+			s[n].rb = a->gpu_rb_state;
+			for (j = 0; j < 2; j++)
+				s[n].dep[j] = a->dep[j].atom ?
+					kbase_jd_atom_id(kctx, a->dep[j].atom) : -1;
+			switch (a->core_req & BASE_JD_REQ_SOFT_JOB_TYPE) {
+			case BASE_JD_REQ_SOFT_FENCE_WAIT:
+				s[n].fence = kbase_fence_in_get(a);
+				s[n].count = kbase_fence_dep_count_read(a);
+				break;
+			case BASE_JD_REQ_SOFT_FENCE_TRIGGER:
+				s[n].fence = kbase_fence_out_get(a);
+				break;
+			}
+			n++;
+		}
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		mutex_unlock(&kctx->jctx.lock);
+		if (n == limit)
+			break;
+	}
+	mutex_unlock(&kbdev->kctx_list_lock);
+
+	off = sysfs_emit(buf, "atoms=%u busy=%u hw_busy=%u limit=%u capped=%u "
+			 "contexts=%u ctx_capped=%u mono_ns=%llu end_mono_ns=%llu\n",
+			 n, busy, hw_busy, limit, n == limit, seen, ctx_capped,
+			 start, ktime_get_ns());
+	for (i = 0; i < n; i++) {
+		if (off > PAGE_SIZE - 320) {
+			off += sysfs_emit_at(buf, off, "truncated\n");
+			break;
+		}
+		off += sysfs_emit_at(buf, off,
+				     "pid=%d ctx=%u atom=%d req=%x state=%u rb=%u dep=%d,%d wait=%d",
+				     s[i].pid, s[i].ctx, s[i].atom, s[i].req, s[i].state,
+				     s[i].rb, s[i].dep[0], s[i].dep[1], s[i].count);
+		if (s[i].fence)
+			off = j10_jm_fence(buf, off, s[i].fence);
+		off += sysfs_emit_at(buf, off, "\n");
+	}
+	for (i = 0; i < n; i++)
+		dma_fence_put(s[i].fence);
+	kfree(s);
+	return off;
+}
+static DEVICE_ATTR_ADMIN_RO(j10_jm);
+
+static umode_t j10_attr_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+	if (attr == &dev_attr_j10_jm.attr && !of_machine_is_compatible("xiaomi,cezanne"))
+		return 0;
+	return attr->mode;
+}
+#endif
+
 static struct attribute *kbase_attrs[] = {
+#if !MALI_USE_CSF && defined(CONFIG_GPU_MT6885) && defined(CONFIG_SYNC_FILE)
+	&dev_attr_j10_jm.attr,
+#endif
 #ifdef CONFIG_MALI_DEBUG
 	&dev_attr_debug_command.attr,
 #if !MALI_USE_CSF
@@ -5376,6 +5536,9 @@ static const struct attribute_group kbase_mempool_attr_group = {
 #endif
 
 static const struct attribute_group kbase_attr_group = {
+#if !MALI_USE_CSF && defined(CONFIG_GPU_MT6885) && defined(CONFIG_SYNC_FILE)
+	.is_visible = j10_attr_visible,
+#endif
 	.attrs = kbase_attrs,
 };
 
