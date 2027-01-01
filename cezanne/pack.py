@@ -32,6 +32,7 @@ parser.add_argument('--gps-memory', action='store_true',
                     help='Link the MT6885 GPS node to its existing reserved memory')
 parser.add_argument('--board-temp', action='store_true',
                     help='Expose the J10 board, connector and charger temperatures')
+parser.add_argument('--torch', action='store_true', help='Load the J10 MT6360 torch driver')
 parser.add_argument('--radio-core', action='store_true',
                     help='Stage wireless-regdb and load rfkill, cfg80211 and bluetooth')
 parser.add_argument('--scp-supply', action='store_true',
@@ -437,7 +438,27 @@ entries['lib/firmware/valhall-1691526.wa'] = entry(0o100644, wa)
 entries['cezanne-init'] = entry(0o100755, (out / 'cezanne-init').read_bytes())
 for name in ['lib/modules']:
     entries[name] = entry(0o040755)
+
+
+def check_module(ko, loaded):
+    deps = sp.check_output(['modinfo', '-F', 'depends', ko], text=True).strip()
+    missing = set(filter(None, deps.split(','))) - loaded
+    if missing:
+        raise ValueError(f'Missing prerequisites for {ko.stem}: {missing}')
+    name = sp.check_output(['modinfo', '-F', 'name', ko], text=True).strip()
+    if name != ko.stem.replace('-', '_'):
+        raise ValueError(f'Unexpected module name {name!r} in {ko}')
+
+
 graphics = Path(__file__).with_name('graphics.load').read_bytes()
+if args.torch:
+    drivers = graphics.decode().splitlines()
+    if drivers.count('mt6360-core') != 1:
+        raise ValueError('J10 torch needs exactly one MT6360 core driver')
+    pos = drivers.index('mt6360-core') + 1
+    check_module(out / 'ko/j10-torch.ko', {name.replace('-', '_') for name in drivers[:pos]})
+    drivers.insert(pos, 'j10-torch')
+    graphics = ('\n'.join(drivers) + '\n').encode()
 if args.reboot:
     rtc = b'rtc-mt6397\n'
     if graphics.splitlines().count(rtc.rstrip()) != 1:
@@ -483,11 +504,7 @@ if args.modem:
         raise ValueError('Incomplete J10 modem load list')
     loaded = set()
     for name in modem:
-        ko = args.modem / (name + '.ko')
-        deps = sp.check_output(['modinfo', '-F', 'depends', ko], text=True).strip()
-        missing = set(filter(None, deps.split(','))) - loaded
-        if missing or sp.check_output(['modinfo', '-F', 'name', ko], text=True).strip() != name.replace('-', '_'):
-            raise ValueError(f'Invalid {name} module or missing prerequisites {missing}')
+        check_module(args.modem / (name + '.ko'), loaded)
         loaded.add(name.replace('-', '_'))
     graphics = graphics.rstrip() + b'\n' + ('\n'.join(modem) + '\n').encode()
 if args.board_temp:
@@ -540,6 +557,10 @@ assert actual['lib/firmware/aw8697_haptic.bin'][1] == aw8697_firmware
 order = actual['graphics.load'][1].decode().splitlines()
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
+if args.torch:
+    assert order.index('j10-torch') == order.index('mt6360-core') + 1
+    assert not modem or order.index('j10-torch') < order.index(modem[0])
+    assert actual['lib/modules/j10-torch.ko'][1] == (out / 'ko/j10-torch.ko').read_bytes()
 if args.reboot:
     assert order.index('j10-reboot') == order.index('rtc-mt6397') + 1
     assert actual['lib/modules/j10-reboot.ko'][1] == (out / 'ko/j10-reboot.ko').read_bytes()

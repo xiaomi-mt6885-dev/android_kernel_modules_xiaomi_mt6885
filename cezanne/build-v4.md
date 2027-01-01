@@ -46,6 +46,10 @@ before the stock sensor HAL starts. This opt-in path needs the same
 Cezanne 4.14 sources. See [sensor testing](sensors/README.md) for the
 081 Android results and remaining suspend and calibration checks.
 
+## Torch
+
+Set `J10_TORCH=1` to include the [MT6360 torch driver](torch/README.md).
+
 ## Board and charger temperatures
 
 Set `J10_BOARD_TEMP=1` to build the [five J10 temperature inputs](thermal/README.md).

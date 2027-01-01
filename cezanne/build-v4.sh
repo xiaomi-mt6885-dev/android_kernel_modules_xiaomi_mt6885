@@ -80,6 +80,11 @@ if [[ ${J10_BOARD_TEMP:-0} == 1 ]]; then
     cp "$OUT/board-temp/j10-board-temp.ko" "$OUT/ko/"
     power_args+=(--board-temp)
 fi
+if [[ ${J10_TORCH:-0} == 1 ]]; then
+    TORCH_OUT="$OUT/torch" bash cezanne/torch/build.sh
+    cp "$OUT/torch/j10-torch.ko" "$OUT/ko/"
+    power_args+=(--torch)
+fi
 
 # Use the SPI1 regulator and the ISEE variant built together with Goodix.
 cp "$OUT/spi067/ko/"{mt6360-regulator,j10-spi1}.ko "$OUT/ko/"
