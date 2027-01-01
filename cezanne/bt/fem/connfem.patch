@@ -1,0 +1,61 @@
+--- a/bt/6885/btif/btmtk_mt66xx.c
++++ b/bt/6885/btif/btmtk_mt66xx.c
+@@ -1683 +1683 @@
+-int32_t btmtk_intcmd_send_connfem_cmd(void)
++static int32_t btmtk_intcmd_send_connfem_cmd(void)
+@@ -1685,3 +1685,4 @@
+-	struct connfem_epaelna_fem_info fem_info;
+-	struct connfem_epaelna_pin_info pin_info;
+-	struct connfem_epaelna_flags_bt bt_flag;
++	struct connfem_epaelna_fem_info fem_info = {};
++	struct connfem_epaelna_pin_info pin_info = {};
++	struct connfem_epaelna_flags_bt bt_flag = {};
++	int ret;
+@@ -1699,5 +1700,6 @@
+-	/* Get data from connfem_api */
+-	connfem_epaelna_get_fem_info(&fem_info);
+-	connfem_epaelna_get_pin_info(&pin_info);
+-	connfem_epaelna_get_flags(CONNFEM_SUBSYS_BT, &bt_flag);
+-
++	/* A board without an external FEM needs no antenna command. */
++	ret = connfem_epaelna_get_fem_info(&fem_info);
++	if (ret == -EOPNOTSUPP)
++		return 0;
++	if (ret)
++		return ret;
+@@ -1709,0 +1712,10 @@
++	/* Do not program the front end from an incomplete configuration. */
++	ret = connfem_epaelna_get_pin_info(&pin_info);
++	if (ret)
++		return ret;
++	if (pin_info.count > ARRAY_SIZE(pin_info.pin))
++		return -EINVAL;
++	ret = connfem_epaelna_get_flags(CONNFEM_SUBSYS_BT, &bt_flag);
++	if (ret)
++		return ret;
++
+@@ -1725,0 +1738,2 @@
++	if (cmd_len - 4 > U8_MAX)
++		return -EMSGSIZE;
+@@ -1729 +1743 @@
+-		return -1;
++		return -ENOMEM;
+@@ -1753 +1767 @@
+-	/* config priority: epa_elna > elna > epa > bypass */
++	/* config priority: epa_elna > epa > elna > bypass */
+@@ -1770,4 +1784,5 @@
+-	btmtk_main_send_cmd(g_sbdev, cmd, cmd_len, NULL, 0, 0, 0, BTMTK_TX_WAIT_VND_EVT);
+-
+-	cif_dev->event_intercept  = FALSE;
+-	vfree(cmd);
++	ret = btmtk_main_send_cmd(g_sbdev, cmd, cmd_len, NULL, 0, 0, 0,
++				  BTMTK_TX_WAIT_VND_EVT);
++	cif_dev->event_intercept = FALSE;
++	if (ret >= 0)
++		ret = p_inter_cmd->result;
+@@ -1775,2 +1790,3 @@
+-	BTMTK_INFO("[InternalCmd] %s done, result = %s", __func__, _internal_evt_result(p_inter_cmd->result));
+-	return p_inter_cmd->result;
++	vfree(cmd);
++	BTMTK_INFO("[InternalCmd] %s done, result = %d", __func__, ret);
++	return ret;
