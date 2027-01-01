@@ -1197,17 +1197,41 @@ void fgr_update_c_dod(struct mtk_battery *gm)
 		algo->fg_c_soc);
 }
 
+/*
+ * initial_set() sampled both RTC cells before battery_init(). Use that
+ * snapshot for J10 so a second read cannot replace a valid 0% with OCV.
+ * CON0 is independent and may be absent even with a valid UI percentage.
+ */
+static bool j10_boot_soc(struct mtk_gauge *gauge, int *ui, int *soc)
+{
+	u8 spare = gauge->hw_status.gspare3_reg;
+
+	if (!j10_rtc_soc_valid(gauge, spare))
+		return false;
+
+	*ui = spare & 0x7f;
+	if (*soc <= 0 || *soc > 100)
+		*soc = *ui;
+	return true;
+}
+
 void fgr_dod_init(struct mtk_battery *gm)
 {
 	int init_swocv = get_ptim_vbat(gm);
 	int con0_soc = gauge_get_int_property(gm, GAUGE_PROP_CON0_SOC);
-	int con0_uisoc = gauge_get_int_property(gm, GAUGE_PROP_RTC_UI_SOC);
+	int con0_uisoc = 0;
+	bool have_j10_ui = false;
 
 	struct mtk_battery_algo *algo;
 	struct fuel_gauge_custom_data *pdata;
 
 	algo = &gm->algo;
 	pdata = &gm->fg_cust_data;
+
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		have_j10_ui = j10_boot_soc(gm->gauge, &con0_uisoc, &con0_soc);
+	else
+		con0_uisoc = gauge_get_int_property(gm, GAUGE_PROP_RTC_UI_SOC);
 
 	algo->rtc_ui_soc = UNIT_TRANS_100 * con0_uisoc;
 	init_swocv = gauge_get_int_property(gm, GAUGE_PROP_PTIM_BATTERY_VOLTAGE)
@@ -1243,7 +1267,7 @@ void fgr_dod_init(struct mtk_battery *gm)
 		       con0_soc, init_swocv);
 	}
 
-	if (algo->rtc_ui_soc == 0 || con0_soc == 0) {
+	if (!have_j10_ui && (algo->rtc_ui_soc == 0 || con0_soc == 0)) {
 		algo->rtc_ui_soc = OCV_to_SOC_c(gm, init_swocv);
 		algo->fg_c_d0_soc = algo->rtc_ui_soc;
 

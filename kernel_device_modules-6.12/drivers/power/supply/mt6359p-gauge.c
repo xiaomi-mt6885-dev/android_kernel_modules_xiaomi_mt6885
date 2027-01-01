@@ -2610,6 +2610,11 @@ static int rtc_ui_soc_get(struct mtk_gauge *gauge,
 	int rtc_ui_soc = 0;
 
 	rtc_value = get_rtc_spare_fg_value(gauge);
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    !j10_rtc_soc_valid(gauge, rtc_value)) {
+		*val = 0;
+		return 0;
+	}
 	rtc_ui_soc = (rtc_value & 0x7f);
 
 	*val = rtc_ui_soc;
@@ -2628,6 +2633,15 @@ static int rtc_ui_soc_set(struct mtk_gauge *gauge,
 	u8 spare3_reg = get_rtc_spare_fg_value(gauge);
 	int spare3_reg_valid = 0;
 	int new_spare3_reg = 0;
+
+	if (of_machine_is_compatible("xiaomi,cezanne")) {
+		if (val < 0 || val > 100)
+			return -ERANGE;
+		if (!j10_rtc_soc_valid(gauge, spare3_reg))
+			return -ENODATA;
+		if ((spare3_reg & 0x7f) == val)
+			return 1;
+	}
 
 	spare3_reg_valid = (spare3_reg & 0x80);
 	new_spare3_reg = spare3_reg_valid + val;

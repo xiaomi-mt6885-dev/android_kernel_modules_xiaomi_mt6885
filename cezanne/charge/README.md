@@ -111,3 +111,28 @@ On 083, reducing the PC input ceiling from 500 mA to 100 mA produced
 two hardware interrupts at CAR -219 and -439. Android held 27% through
 the first and showed 26% after the second. The input ceiling returned
 to 500 mA. Charging direction symmetry was tested in the replay only.
+
+## Keeping the displayed battery level across boots
+
+The MT6359P RTC provider exposes AL_HOU and AL_MTH high bytes as two
+one-byte NVMEM cells at offsets 0 and 1. The first tracks pack continuity.
+The second stores the displayed percentage in bits 0–6 with bit 7 set
+when valid. The PMIC CON0 field holds the independent internal SOC.
+The merged DT checks in `cezanne/pack.py` verify the cell references,
+order, byte lengths and RTC module load order.
+
+J10 uses the RTC snapshot taken by initial_set(). A valid displayed 0%
+is distinct from a failed read. If CON0 is missing or above 100, use the
+valid displayed value to seed the internal estimate. Ignore invalid RTC
+bytes or a pack change and leave those cells untouched until the RTC is
+initialized. Run `CC=gcc bash cezanne/charge/test-rtc.sh` and repeat with
+Clang to exercise every RTC byte, CON0 field and pair of validity flags.
+
+On the same phone, 4.14 showed 27% (BMS raw 2706). Build 082 could not
+locate the cells and showed the internal 42% despite RTC bytes 60 9b 80.
+Build 083 read 27% and kept 42% internally. After 43.9 mAh net discharge
+the displayed value reached 26% and the bytes changed to 60 9a 80. Build
+084 then booted with UI 26% and CON0 40%. Android reported 26% as well.
+No RTC bytes or Android battery levels were injected. The zero and
+invalid cases have only been tested on the host. These checks do not
+measure pack aging, cycle count, charge efficiency or fast charging.

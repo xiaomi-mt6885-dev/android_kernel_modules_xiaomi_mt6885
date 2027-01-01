@@ -307,6 +307,17 @@ struct mtk_gauge {
 	struct hrtimer gauge_hrtimer;
 };
 
+/*
+ * A J10 boot can inherit separate UI and internal SOC values. A failed
+ * NVMEM read returns zero, so it must never clear the validity bit on
+ * writeback. Do not reuse a previous pack's value after battery removal.
+ */
+static inline bool j10_rtc_soc_valid(const struct mtk_gauge *gauge, u8 spare)
+{
+	return !gauge->hw_status.rtc_invalid && !gauge->hw_status.is_bat_plugout &&
+		(spare & 0x80) && (spare & 0x7f) <= 100;
+}
+
 struct mtk_gauge_sysfs_field_info {
 	struct device_attribute attr;
 	enum gauge_property prop;

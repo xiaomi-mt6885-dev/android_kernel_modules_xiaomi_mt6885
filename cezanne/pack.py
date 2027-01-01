@@ -141,6 +141,18 @@ put(gauge, 'compatible', 'mediatek,mt6359p-gauge')
 put(gauge, 'status', 'okay')
 put(gauge, 'gauge_name', 'gauge')
 put(gauge, 'alias_name', 'MT6359')
+# MT6359P RTC exposes the high bytes of AL_HOU and AL_MTH in that order.
+# The gauge keeps the user-visible percentage separate from PMIC CON0.
+cells(rtc, '#address-cells', 1)
+cells(rtc, '#size-cells', 1)
+fg_cells = [('fg-init@0', 0x304, 'initialization'), ('fg-soc@1', 0x305, 'state-of-charge')]
+for offset, (name, handle, _) in enumerate(fg_cells):
+    node = rtc + '/' + name
+    sp.check_call(['fdtput', '-c', dt, node])
+    cells(node, 'reg', offset, 1)
+    cells(node, 'phandle', handle)
+cells(gauge, 'nvmem-cells', *(h for _, h, _ in fg_cells))
+put(gauge, 'nvmem-cell-names', *(n for _, _, n in fg_cells))
 put("/pwrap@10026000/mt6359-pmic/mt635x-auxadc", "compatible", "mediatek,mt6359p-auxadc")
 aux = '/pwrap@10026000/mt6359-pmic/mt635x-auxadc'
 for name, channel in [('imp', 15), ('imix_r', 16)]:
@@ -321,6 +333,15 @@ assert sp.check_output(['fdtget', '-t', 'x', merged, '/mddriver', 'power-domains
     ['fdtget', '-t', 'x', merged, '/j10-md1-power', 'phandle'])
 assert sp.check_output(['fdtget', merged, '/mt6359_gauge', 'status']).strip() == b'disabled'
 assert sp.check_output(['fdtget', merged, gauge, 'compatible']).strip() == b'mediatek,mt6359p-gauge'
+assert sp.check_output(['fdtget', merged, gauge, 'nvmem-cell-names']).split() == [
+    b'initialization', b'state-of-charge']
+refs = sp.check_output(['fdtget', '-t', 'u', merged, gauge, 'nvmem-cells']).split()
+assert len(refs) == 2 and refs[0] != refs[1]
+for offset, (name, _, _) in enumerate(fg_cells):
+    node = rtc + '/' + name
+    assert sp.check_output(['fdtget', '-t', 'u', merged, node, 'phandle']).strip() == refs[offset]
+    assert sp.check_output(['fdtget', '-t', 'u', merged, node, 'reg']).split() == [
+        str(offset).encode(), b'1']
 for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (p, 0x300),
                     (adc, 0x302), (charger, 0x303), (gauge, 0x301), ('/battery', 0x1b6),
                     ('/chosen', 0xf0), (aux, 0x102)]:
@@ -520,6 +541,7 @@ assert all(actual[f'lib/modules/{name}.ko'][1] for name in graphics.decode().spl
 assert order.index('leds-mtk') < order.index('mediatek-drm') < order.index('leds-mtk-disp')
 assert sp.check_output(['fdtget', '-t', 'u', merged, '/disp_leds/backlight', 'max-brightness']).strip() == b'2047'
 assert order.index('mt6397') < order.index('mtk-pmic-keys')
+assert order.index('mt6397') < order.index('rtc-mt6397') < order.index('mt6359p-battery')
 assert b'short power press requested' not in actual['lib/modules/mtk-pmic-keys.ko'][1]
 assert sp.check_output(['fdtget', '-t', 'u', merged, keys + '/power', 'linux,keycodes']).strip() == b'116'
 assert sp.check_output(['fdtget', '-t', 'u', merged, '/kp@10010000', 'mediatek,kpd-hw-init-map']).split()[:2] == [b'115', b'114']
