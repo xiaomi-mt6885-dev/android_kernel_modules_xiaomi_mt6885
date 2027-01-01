@@ -154,9 +154,7 @@ static struct mtk_drm_property mtk_crtc_property[CRTC_PROP_MAX] = {
 	{DRM_MODE_PROP_ATOMIC, "DBI_COUNT_BLOCK_V", 0, ULONG_MAX, 0},
 	{DRM_MODE_PROP_ATOMIC, "DBI_COUNT_FENCE_IDX", 0, ULONG_MAX, 0},
 #ifdef CONFIG_CANNON_BRINGUP
-	/* The vendor HWC requires these names even with the features disabled.
-	 * Only the disabled value is supported; enabling must fail validation.
-	 */
+	/* Disabled by default. Cezanne advertises two FOD UI flags below. */
 	{DRM_MODE_PROP_ATOMIC, "ICON_ENABLE", 0, 0, 0},
 	{DRM_MODE_PROP_ATOMIC, "ENROLL_ENABLE", 0, 0, 0},
 	{DRM_MODE_PROP_ATOMIC, "SKIP_CONFIG", 0, 0, 0},
@@ -2898,7 +2896,8 @@ static int mtk_drm_crtc_set_property(struct drm_crtc *crtc,
 #ifdef CONFIG_CANNON_BRINGUP
 			if ((i == CRTC_PROP_CANNON_ICON_ENABLE ||
 			     i == CRTC_PROP_CANNON_ENROLL_ENABLE ||
-			     i == CRTC_PROP_CANNON_SKIP_CONFIG) && val)
+			     i == CRTC_PROP_CANNON_SKIP_CONFIG) &&
+			    val > property->values[1])
 				return -EOPNOTSUPP;
 #endif
 			crtc_state->prop_val[i] = val;
@@ -22856,11 +22855,28 @@ static void mtk_drm_crtc_attach_property(struct drm_crtc *crtc)
 	DDPINFO("%s:%d crtc:%d\n", __func__, __LINE__, index);
 
 	if (num == 0) {
+#ifdef CONFIG_CANNON_BRINGUP
+		bool cezanne = private->data->mmsys_id == MMSYS_MT6885 &&
+			       of_machine_is_compatible("xiaomi,cezanne");
+#endif
 		for (i = 0; i < CRTC_PROP_MAX; i++) {
+			u64 max_val;
+
 			crtc_prop = &(mtk_crtc_property[i]);
+			max_val = crtc_prop->max;
+#ifdef CONFIG_CANNON_BRINGUP
+			/*
+			 * The J10 HWC sends these booleans with lock screen
+			 * frames. Rejecting one aborts the entire atomic commit
+			 * and leaves its already allocated present fence pending.
+			 */
+			if (cezanne && (i == CRTC_PROP_CANNON_ICON_ENABLE ||
+					i == CRTC_PROP_CANNON_ENROLL_ENABLE))
+				max_val = 1;
+#endif
 			mtk_crtc_prop[i] = drm_property_create_range(
 				dev, crtc_prop->flags, crtc_prop->name,
-				crtc_prop->min, crtc_prop->max);
+				crtc_prop->min, max_val);
 			if (!mtk_crtc_prop[i]) {
 				DDPPR_ERR("fail to create property:%s\n",
 					  crtc_prop->name);
