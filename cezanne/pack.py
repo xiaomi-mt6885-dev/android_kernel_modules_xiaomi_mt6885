@@ -26,6 +26,8 @@ parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
 parser.add_argument('--btif', action='store_true',
                     help='Register the J10 BTIF transport and clock without starting the radio')
+parser.add_argument('--radio-core', action='store_true',
+                    help='Stage wireless-regdb and load rfkill, cfg80211 and bluetooth')
 parser.add_argument('--scp-supply', action='store_true',
                     help='Expose the dedicated SSHUB request for the sensor hub')
 parser.add_argument('--sensor-hub', action='store_true',
@@ -433,6 +435,19 @@ if args.conn_clock:
     graphics = graphics.rstrip() + b'\nconn-clock\n'
 if args.btif:
     graphics = graphics.rstrip() + b'\nj10-btif-clock\nbtif_drv\n'
+if args.radio_core:
+    radio = ['rfkill', 'cfg80211', 'bluetooth']
+    regdb = {
+        'regulatory.db': '2fb33ca0074db573e05ef7dd50bb45b63c0ff98b7e852e1105ebad536fae8e6b',
+        'regulatory.db.p7s': 'c941c08f51c93e46722293b85631604c3740d86c3de0c75f79aef50d2e919179',
+        'regulatory.db.LICENSE': 'aac5441a2957ad9688be622b5c3e6f73df25b6947159e45bc20752a234ad597f',
+    }
+    for name, digest in regdb.items():
+        data = (out / 'regdb' / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f'Unexpected J10 wireless-regdb file {name}')
+        entries['lib/firmware/' + name] = entry(0o100644, data)
+    graphics = graphics.rstrip() + b'\n' + ('\n'.join(radio) + '\n').encode()
 if args.sensor_hub:
     hub = ['hf_manager', 'j10-scp-memory', 'j10-scp-hub', 'j10-scp-core',
            'j10-nanohub', 'j10-scp-owner']
@@ -517,6 +532,18 @@ if args.btif:
     assert order.index('i2c-clock') < order.index('j10-btif-clock') < order.index('btif_drv')
     for name in ('j10-btif-clock', 'btif_drv'):
         assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
+if args.radio_core:
+    start = order.index(radio[0])
+    assert order[start:start + len(radio)] == radio
+    if args.btif:
+        assert start == order.index('btif_drv') + 1
+    if args.sensor_hub:
+        assert start + len(radio) == order.index(hub[0])
+    for name in radio:
+        assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
+    for name, digest in regdb.items():
+        fields, data = actual['lib/firmware/' + name]
+        assert fields[1] == 0o100644 and hashlib.sha256(data).hexdigest() == digest
 if args.sensor_hub:
     start = order.index(hub[0])
     assert max(order.index('cez-mfg'), order.index('mt6359p-regulator')) < start

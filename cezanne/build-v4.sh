@@ -9,6 +9,10 @@ BACKUPS=$(realpath -e "${BACKUPS:-../backups}")
 export GKI BACKUPS PYTHONDONTWRITEBYTECODE=1
 export PATH="$GKI/toolchain/clang-r596125/bin:$PATH"
 
+if [[ ${J10_RADIO_CORE:-0} == 1 ]]; then
+    J10_REGDB_DEB=$(realpath -e "${J10_REGDB_DEB:?Supply the wireless-regdb .deb from cezanne/wifi/CORE.md}")
+fi
+
 # Check local inputs before starting the vendor build.
 for file in "$GKI"/{common/Makefile,dl/Image.gz,toolchain/clang-r596125/bin/clang} \
             "$GKI"/{out,out-vendor}/{.config,Module.symvers} \
@@ -48,6 +52,13 @@ bash cezanne/akm/build.sh
 bash cezanne/conn-clock.sh
 BTIF_OUT="$OUT/btif" bash cezanne/bt/build-btif.sh
 cp "$OUT/btif/ko/"{j10-btif-clock,btif_drv}.ko "$OUT/ko/"
+radio_args=()
+if [[ ${J10_RADIO_CORE:-0} == 1 ]]; then
+    REGDB_OUT="$OUT/regdb" bash cezanne/wifi/stage-regdb.sh "$J10_REGDB_DEB"
+    RADIO_CORE_OUT="$OUT/radio-core" bash cezanne/wifi/build-core.sh
+    cp "$OUT/radio-core/ko/"{rfkill,cfg80211,bluetooth}.ko "$OUT/ko/"
+    radio_args+=(--radio-core)
+fi
 # Opt in while system suspend and calibration remain under test.
 sensor_args=()
 if [[ ${J10_SENSOR_HUB:-0} == 1 ]]; then
@@ -64,7 +75,7 @@ cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
 cp "$OUT/camera/cez-fan53870.ko" "$OUT/ko/"
 cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
 python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
-    --peripherals --goodix --hall --fan53870 --conn-clock --btif --scp-supply "${sensor_args[@]}" --imx682 --reboot --modem "$MD_OUT/ko"
+    --peripherals --goodix --hall --fan53870 --conn-clock --btif "${radio_args[@]}" --scp-supply "${sensor_args[@]}" --imx682 --reboot --modem "$MD_OUT/ko"
 (
     cd "$OUT"
     sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS
