@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -f "$tmp"/{sample.inc,test,mutant.dtb}; rmdir "$tmp"' EXIT
 stage=${PD_OUT:-../out/j10-pd}/build
 awk '
-    /^#define (MTK|PD) / {print}
+    /^#define (MTK|PD|J10_OFFLINE_HOLD_MS) / {print}
     /^static const char \*real_name\(/ || /^static void sample\(/ {emit=1}
     emit {print}
     /^}/ {emit=0}

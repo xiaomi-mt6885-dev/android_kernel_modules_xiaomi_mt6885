@@ -49,20 +49,47 @@
 +		.name = "j10-tcpm",
 --- a/j10-micharge.c
 +++ b/j10-micharge.c
-@@ -2 +2 @@
+@@ -1,20 +1,24 @@
+ // SPDX-License-Identifier: GPL-2.0
 -/* Read-only MIUI USB supply for Cannon. Never programs the charger. */
 +/* Read-only MIUI USB supply for Cezanne. Never programs the charger. */
-@@ -11 +11 @@
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/of.h>
+ #include <linux/workqueue.h>
++#include <linux/jiffies.h>
+ 
+ #define MTK "mt6360-chg.1.auto"
 -#define PD "tcpm-source-psy-2-004e"
 +#define PD "tcpm-source-psy-5-004e"
-@@ -101 +101 @@
++#define J10_OFFLINE_HOLD_MS 2000
+ static struct platform_device *pdev;
+ static struct power_supply *usb;
+ static struct iio_channel *vbus, *ibus;
+ static struct delayed_work refresh;
+ static int online, kind, fast = -1;
+ static bool stopping;
++static bool hold_off;
++static unsigned long hold_start;
+ 
+ static int prop(struct power_supply *psy, enum power_supply_property key)
+ {
+@@ -98,24 +102,53 @@
+ 	int type = on ? prop(chg, POWER_SUPPLY_PROP_USB_TYPE) : 0;
+ 	int mv = 0, bus = 0, quick = 0;
+ 
 -	if (type < 0)
 +	if (type < 0 || type == POWER_SUPPLY_USB_TYPE_PD)
-@@ -106 +106,2 @@
+ 		type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 	if (on && prop(pd, POWER_SUPPLY_PROP_ONLINE) == 1 &&
+ 	    prop(pd, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD) {
+ 		mv = prop(pd, POWER_SUPPLY_PROP_VOLTAGE_NOW) / 1000;
 -		if (mv == 9000 && prop(pd, POWER_SUPPLY_PROP_CURRENT_NOW) > 0 &&
 +		if (mv == 9000 && prop(pd, POWER_SUPPLY_PROP_CURRENT_NOW) > 500000 &&
 +		    prop(chg, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD &&
-@@ -108 +109,7 @@
+ 		    !iio_read_channel_processed(vbus, &bus) &&
 -		    bus >= 8250000 && bus <= 9750000) {
 +		    bus >= 8250000 && bus <= 9750000 &&
 +		    prop(chg, POWER_SUPPLY_PROP_ONLINE) == 1 &&
@@ -71,30 +98,82 @@
 +		    prop(pd, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD &&
 +		    prop(pd, POWER_SUPPLY_PROP_CURRENT_NOW) > 500000 &&
 +		    prop(chg, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD) {
-@@ -114,0 +122,4 @@
+ 			type = POWER_SUPPLY_USB_TYPE_PD;
+ 			quick = 1;
+ 		} else if (mv == 5000) {
+ 			type = POWER_SUPPLY_USB_TYPE_PD;
+ 		}
+ 	}
 +	if (on && prop(chg, POWER_SUPPLY_PROP_ONLINE) != 1) {
 +		on = quick = 0;
 +		type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 +	}
-@@ -131 +142 @@
+ 	if (pd)
+ 		power_supply_put(pd);
+ 	if (chg)
+ 		power_supply_put(chg);
++	/* A PD source can cycle VBUS once while the plug seats. Hold the
++	 * published online state across a short gap so Android sees one plug.
++	 */
++	if (!on && READ_ONCE(online) == 1) {
++		if (!hold_off) {
++			hold_off = true;
++			hold_start = jiffies;
++			mod_delayed_work(system_freezable_wq, &refresh,
++					 msecs_to_jiffies(J10_OFFLINE_HOLD_MS));
++			return;
++		}
++		if (time_before(jiffies, hold_start + msecs_to_jiffies(J10_OFFLINE_HOLD_MS))) {
++			mod_delayed_work(system_freezable_wq, &refresh,
++					 hold_start + msecs_to_jiffies(J10_OFFLINE_HOLD_MS) - jiffies);
++			return;
++		}
++	}
++	hold_off = false;
+ 	if (fast != quick || online != on || kind != type) {
+ 		char real[64];
+ 		char *env[] = { quick ? "POWER_SUPPLY_QUICK_CHARGE_TYPE=1" :
+@@ -128,7 +161,7 @@
+ 		snprintf(real, sizeof(real), "POWER_SUPPLY_REAL_TYPE=%s", real_name(type));
+ 		power_supply_changed(usb);
+ 		ret = kobject_uevent_env(&usb->dev.kobj, KOBJ_CHANGE, env);
 -		pr_info("cannon-mi: online=%d type=%s quick=%d mv=%d bus=%d event=%d\n",
 +		pr_info("j10-mi: online=%d type=%s quick=%d mv=%d bus=%d event=%d\n",
-@@ -144 +155 @@
+ 			on, real_name(type), quick, mv, bus, ret);
+ 	}
+ 	if (!READ_ONCE(stopping) && on)
+@@ -141,7 +174,7 @@
+ 
+ 	if (action == PSY_EVENT_PROP_CHANGED && !READ_ONCE(stopping) &&
+ 	    (!strcmp(psy->desc->name, PD) || !strcmp(psy->desc->name, MTK)))
 -		mod_delayed_work(system_freezable_wq, &refresh, msecs_to_jiffies(250));
 +		mod_delayed_work(system_freezable_wq, &refresh, 0);
-@@ -155 +166 @@
+ 	return NOTIFY_OK;
+ }
+ static struct notifier_block nb = { .notifier_call = changed };
+@@ -152,12 +185,16 @@
+ 	struct device_node *np;
+ 	int ret;
+ 
 -	if (!of_machine_is_compatible("xiaomi,cannon"))
 +	if (!of_machine_is_compatible("xiaomi,cezanne"))
-@@ -157 +168 @@
+ 		return -ENODEV;
 -	np = of_find_node_by_path("/i2c5@11d00000/subpmic@34/charger");
 +	np = of_find_node_by_path("/i2c5@11F00000/subpmic@34/charger");
-@@ -160 +171,5 @@
+ 	if (!np)
+ 		return -ENODEV;
 -	pdev = platform_device_register_simple("cannon-micharge", -1, NULL, 0);
 +	if (!of_property_present(np, "xiaomi,j10-fixed-pd")) {
 +		of_node_put(np);
 +		return -ENODEV;
 +	}
 +	pdev = platform_device_register_simple("j10-micharge", -1, NULL, 0);
-@@ -198 +213 @@
+ 	if (IS_ERR(pdev)) {
+ 		of_node_put(np);
+ 		return PTR_ERR(pdev);
+@@ -195,4 +232,4 @@
+ module_init(mi_init);
+ module_exit(mi_exit);
+ MODULE_LICENSE("GPL");
 -MODULE_DESCRIPTION("Cannon MIUI USB charge reporting");
 +MODULE_DESCRIPTION("Cezanne MIUI USB charge reporting");

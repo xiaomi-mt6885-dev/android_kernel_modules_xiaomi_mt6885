@@ -17,8 +17,12 @@ struct power_supply { int value[4]; };
 struct work_struct {};
 static struct power_supply pmu, port;
 static int fast = -1, kind, online, adc, fail, events, delayed, drop;
-static bool stopping;
+static bool stopping, hold_off;
+static unsigned long hold_start, jiffies = 1;
 static const char *last_event;
+#define msecs_to_jiffies(ms) ((unsigned long)(ms) / 10)
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define mod_delayed_work(q, w, d) (++delayed, (void)(d))
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define READ_ONCE(x) (x)
 #define power_supply_get_by_name(n) (!strcmp(n, "mt6360-chg.1.auto") ? &pmu : \
@@ -94,8 +98,45 @@ int main(void)
 	drop = 3;
 	expect(1, 0, 0);
 	port.value[3] = 1500000;
+	/* A detach during conversion is held, not published immediately. */
 	drop = 1;
+	n = events;
+	delayed = 0;
+	sample(NULL);
+	assert(online == 1 && fast == 1 && kind == pd && events == n && delayed == 1);
+	jiffies += 100;
+	delayed = 0;
+	sample(NULL);
+	assert(online == 1 && fast == 1 && kind == pd && events == n && delayed == 1);
+	jiffies += 100;
 	expect(0, 0, 0);
-	puts("PASS MIUI PD event, deduplication, host, ADC faults and detach during conversion");
+	assert(events == n + 1);
+
+	/* VBUS dip shorter than the hold is not a replug. */
+	drop = 0;
+	pmu.value[0] = 1;
+	pmu.value[1] = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	port = (struct power_supply){ {0, 0, 0, 0} };
+	expect(1, 0, 0);
+	n = events;
+	pmu.value[0] = 0;
+	jiffies += 1;
+	delayed = 0;
+	sample(NULL);
+	assert(online == 1 && events == n && delayed == 1);
+	jiffies += 130;
+	pmu.value[0] = 1;
+	pmu.value[1] = POWER_SUPPLY_USB_TYPE_SDP;
+	expect(1, 0, POWER_SUPPLY_USB_TYPE_SDP);
+	assert(events == n + 1);
+	/* A real unplug after the hold expires is still reported. */
+	pmu.value[0] = 0;
+	jiffies += 1;
+	delayed = 0;
+	sample(NULL);
+	assert(online == 1 && events == n + 1 && delayed == 1);
+	jiffies += 200;
+	expect(0, 0, 0);
+	puts("PASS MIUI PD event, deduplication, host, ADC faults, VBUS dip hold and detach");
 	return 0;
 }

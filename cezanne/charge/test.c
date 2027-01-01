@@ -639,7 +639,7 @@ static void check_pd(void)
 		case 7: jc_raw = 139; break;
 		case 8: jc_raw = 76; break;
 		case 9: jc_raw = -1; break;
-		case 10: temp = 400; break;
+		case 10: temp = 500; break;
 		case 11: temp = 149; break;
 		case 12: bat_uv = 3499999; break;
 		case 13: bat_uv = 4200000; break;
@@ -651,10 +651,10 @@ static void check_pd(void)
 		case 19: regs[0x3e0] |= MT6360_CHG_TREG_MASK; break;
 		case 20: regs[0x311] |= MT6360_OPA_MODE_MASK; break;
 		case 21: regs[0x312] = 0; break;
-		case 22: xm_status = 0x105; break;
-		case 23: xm_status = 3; break;
-		case 24: xm_status = 6; break;
-		case 25: regs[0x327] = 2 << 4; break;
+		case 22: regs[0x3e7] = 0; break;
+		case 23: read_err = 0x361; break;
+		case 24: regs[0x361] = 0; break;
+		case 25: regs[0x314] = 56 << 1; break;
 		case 26: supply_err = POWER_SUPPLY_PROP_CURRENT_NOW; break;
 		case 27: adc_err = -EIO; break;
 		case 28: unplug_adc = true; break;
@@ -689,6 +689,61 @@ static void check_pd(void)
 	write_err = 0;
 	assert(tick(true, 350) == 500000);
 	puts("PASS 33 PD fault cases, stricter ICHG, failed writes and recovery");
+
+	/* The stock 4.14 driver overrides D+/D- typing when PD is active.
+	 * On J10 the 9 V PD charger reads XMUSB350 OCP (0x1) and BC1.2 SDP.
+	 */
+	{
+		static const int xms[] = { -EIO, 0x105, 0x1, 0x3, 0x4, 0x6, 0x11, 0x0c };
+		int k;
+
+		for (k = 0; k < ARRAY_SIZE(xms); k++) {
+			setup_pd();
+			xm_status = xms[k];
+			assert(tick(true, 350) == 500000);
+			assert(state.psy_usb_type == POWER_SUPPLY_USB_TYPE_PD);
+			assert(tick(true, 1199) == 500000);
+			assert(tick(true, 1) == 700000 && ichg() == 700000);
+		}
+		/* Without a contract the BC1.2 veto remains. */
+		setup_pd();
+		xm_status = 0x105;
+		pd_kind = POWER_SUPPLY_USB_TYPE_C;
+		uv = 5000000;
+		assert(tick(true, 2000) == 500000 && ichg() == 500000);
+
+		/* A VBUS-edge IRQ during a live contract must not fall back
+		 * to the BC1.2 SDP reading or drop the PD limit.
+		 */
+		full_pd();
+		regs[0x327] = 2 << 4;
+		xm_status = 0x1;
+		i = events;
+		xm_reads = 0;
+		assert(tick(false, 0) == 1500000 && ichg() == 1500000);
+		assert(state.psy_usb_type == POWER_SUPPLY_USB_TYPE_PD && events == i);
+		assert(!xm_reads);
+		assert(tick(true, 1000) == 1500000 && ichg() == 1500000);
+		assert(state.psy_usb_type == POWER_SUPPLY_USB_TYPE_PD);
+		pd_on = 0;
+		assert(tick(false, 0) == 500000 && ichg() == 500000);
+
+		/* PD ramps up to 49.9 C and stops at 50.0 C. */
+		setup_pd();
+		temp = 499;
+		assert(tick(true, 350) == 500000 && state.psy_usb_type == POWER_SUPPLY_USB_TYPE_PD);
+		temp = 500;
+		assert(tick(true, 1000) == 500000 && state.psy_usb_type != POWER_SUPPLY_USB_TYPE_PD);
+		/* A hot battery keeps PD off even when an IRQ sees a contract. */
+		setup_pd();
+		temp = 510;
+		assert(tick(true, 350) == 500000);
+		assert(state.psy_usb_type != POWER_SUPPLY_USB_TYPE_PD);
+		i = events;
+		assert(tick(false, 0) == 500000);
+		assert(state.psy_usb_type != POWER_SUPPLY_USB_TYPE_PD && events == i);
+	}
+	puts("PASS PD contract overrides XMUSB350/BC1.2 typing, IRQ keeps live contract, no-contract veto retained");
 }
 
 int main(void)

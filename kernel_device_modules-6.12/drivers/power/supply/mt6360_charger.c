@@ -978,7 +978,7 @@ static bool mt6360_j10_battery_ok(bool pd)
 		!power_supply_get_property(bat, POWER_SUPPLY_PROP_HEALTH, &val) &&
 		val.intval == POWER_SUPPLY_HEALTH_GOOD &&
 		!power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &val) &&
-		val.intval >= 150 && val.intval < (pd ? 400 : 420);
+		val.intval >= 150 && val.intval < (pd ? 500 : 420);
 	if (ok && pd)
 		ok = !power_supply_get_property(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) &&
 			val.intval >= 3500000 && val.intval < 4200000;
@@ -1165,9 +1165,17 @@ static void mt6360_detect(struct mt6360_chg_info *mci, bool poll)
 		mt6360_set_dpdm(mci, false);
 	if (mci->j10) {
 		xm = poll ? mt6360_j10_xm_type(&pd_allowed) : POWER_SUPPLY_USB_TYPE_UNKNOWN;
-		if (poll && mci->fixed_pd) {
+		if (mci->fixed_pd) {
 			pd_ua = j10_pd_contract();
-			if (type == POWER_SUPPLY_USB_TYPE_SDP || type == POWER_SUPPLY_USB_TYPE_CDP)
+			/* A negotiated PD contract is authoritative over
+			 * D+/D- typing. In PD mode XMUSB350 reports OCP or
+			 * unknown and BC1.2 can report SDP once VBUS is at
+			 * 9 V, as the stock 4.14 PD_ACTIVE override does.
+			 */
+			if (pd_ua > 0)
+				pd_allowed = true;
+			else if (poll && (type == POWER_SUPPLY_USB_TYPE_SDP ||
+					  type == POWER_SUPPLY_USB_TYPE_CDP))
 				pd_allowed = false;
 		}
 		/* Either detector may veto a higher limit. */
@@ -1181,10 +1189,18 @@ apply:
 	if (mci->j10) {
 		previous = mci->applied_ua;
 		if (mci->fixed_pd && (pd_ua || mci->contract_ua || mci->pd_owned)) {
-			if (pd_ua > 0 && pd_allowed)
-				ret = j10_pd_step(mci, pd_ua, &type);
-			else
+			if (pd_ua > 0 && pd_allowed) {
+				/* IRQs only report VBUS edges. With a live
+				 * contract keep the last validated type and
+				 * limits; the poll revalidates and ramps.
+				 */
+				if (poll)
+					ret = j10_pd_step(mci, pd_ua, &type);
+				else
+					type = READ_ONCE(mci->psy_usb_type);
+			} else {
 				ret = j10_drop_limits(mci);
+			}
 			if (!ret && type == POWER_SUPPLY_USB_TYPE_PD)
 				retry = false;
 		} else {
