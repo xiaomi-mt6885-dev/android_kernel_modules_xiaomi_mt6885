@@ -144,7 +144,8 @@ static void cdev_init(struct cdev *dev, const struct file_operations *ops)
 
 int main(void)
 {
-	assert(registration_only);
+	assert(registration_only == EXPECT_REGISTRATION_ONLY);
+	registration_only = true;
 	match = true;
 	assert(connfem_mod_init() == -EOPNOTSUPP);
 	assert(!references && !depth && !firmware && !connfem_ctx);

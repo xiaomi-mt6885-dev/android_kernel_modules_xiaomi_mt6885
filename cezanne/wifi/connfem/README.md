@@ -10,8 +10,8 @@ or `CONNFEM_OUT`. It leaves the staged source in the printed build directory.
 Use `bash cezanne/wifi/connfem/test.sh <build-directory>` to repeat the
 sanitizer tests. Set `CC` to choose the host compiler.
 
-The standalone patch applies directly to Xaga. The full WLAN build has a
-different staging patch. This build does not change the boot load list.
+The standalone patch applies directly to Xaga. Neither build changes the
+boot load list.
 The character device gets its operations and module reference before the
 device event. Registration errors preserve their errno and unwind the
 driver, device number, class and cdev in reverse order. A configuration
@@ -19,6 +19,19 @@ context can exist without a matching platform device, so the final cleanup
 also handles contexts left after unregister. Host tests exercise failure
 at each of five stages with no configuration, a file-backed context and a
 bound device, plus normal unloads and a matching DT.
+
+## Full Wi-Fi build
+
+After applying the MT6885 changes to a disposable Wi-Fi source tree, run
+`bash cezanne/wifi/connfem/stage.sh "$WIFI_OUT/connfem"` before compiling
+ConnFEM. This replaces only the staged connfem_module.c using the pinned
+source and the same rollback patch. It verifies the ConnFEM API header
+and enables firmware processing by default. Repeat the host tests with
+`bash cezanne/wifi/connfem/test.sh "$WIFI_OUT/connfem" firmware`.
+
+The standalone and integrated builds check their respective defaults before
+running the same error paths. Only the standalone registration mode has
+been exercised on the phone.
 
 ## On-device scope
 
