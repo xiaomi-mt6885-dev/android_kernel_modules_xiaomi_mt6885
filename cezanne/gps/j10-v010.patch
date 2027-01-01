@@ -1,0 +1,406 @@
+--- a/gps_dl_module.c
++++ b/gps_dl_module.c
+@@ -19 +19,3 @@
+-	mtk_gps_data_link_devices_init();
++	ret = mtk_gps_data_link_devices_init();
++	if (ret)
++		return ret;
+@@ -54,0 +57 @@
++MODULE_DESCRIPTION("J10 MT6885 GPS data link v010");
+--- a/hal/inc/gps_dl_isr.h
++++ b/hal/inc/gps_dl_isr.h
+@@ -45,0 +46 @@
++	bool wake_enabled;
+--- a/hw/gps_dl_hw_gps.c
++++ b/hw/gps_dl_hw_gps.c
+@@ -347 +347 @@
+-		"mcub d2a flag=0x%08x, d0/1/2/3/4/5/6/7/8=0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x",
++		"mcub d2a flag=0x%08x, d0/1/2/3/4/5/6/7/8=0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x/0x%08x",
+--- a/linux/gps_data_link_devices.c
++++ b/linux/gps_data_link_devices.c
+@@ -237,2 +236,0 @@
+-	gps_dl_device_context_deinit();
+-
+@@ -254,0 +253 @@
++	smp_store_release(&gps_dl_links_ready, false);
+@@ -294,17 +293 @@
+-#if 0
+-	enum gps_dl_irq_index_enum irq_idx;
+-
+-	for (irq_idx = 0; irq_idx < GPS_DL_IRQ_NUM; irq_idx++)
+-		;
+-#endif
+-
+-	/*
+-	 * GPS_DL_IRQ_NUM == GPS_DL_IRQ_DMA+1 if GPS_DL_HAS_MCUDL
+-	 * GPS_DL_IRQ_NUM == GPS_DL_IRQ_HIF_ON+1 if GPS_DL_HAS_MCUDL
+-	 * we also uses GPS_DL_IRQ_NUM anyway,
+-	 * gps_dl_linux_irq_index_to_id will return 0 if the irq does not defined in dts,
+-	 * and than irq_register will be bypassed for it.
+-	 */
+-	gps_dl_linux_irqs_register(gps_dl_irq_get(0), GPS_DL_IRQ_NUM);
+-
+-	return 0;
++	return gps_dl_linux_irqs_register(gps_dl_irq_get(0), GPS_DL_IRQ_NUM);
+@@ -319,23 +302,30 @@
+-static int gps_dl_devices_init(void)
+-{
+-#if GPS_DL_HAS_PLAT_DRV
+-	gps_dl_linux_plat_drv_register();
+-#else
+-	gps_dl_device_context_init();
+-#endif
+-
+-#if GPS_DL_GET_PLATFORM_CLOCK_FREQ
+-	gps_dl_clock_mng_init();
+-#endif
+-
+-	return 0;
+-}
+-
+-void gps_dl_device_context_init(void)
+-{
+-	int result;
+-	enum gps_dl_link_id_enum link_id;
+-	dev_t devno = 0;
+-	struct gps_each_device *p_dev = NULL;
+-
+-	result = alloc_chrdev_region(&devno, gps_dl_devno_minor,
++#if !GPS_DL_HAS_PLAT_DRV || !GPS_DL_HAS_CTRLD || GPS_DL_NO_USE_IRQ || GPS_DL_HW_IS_MOCK
++#error Unexpected v010 platform configuration
++#endif
++
++bool gps_dl_links_ready;
++
++int gps_dl_device_context_init(void)
++{
++	struct gps_each_device *dev;
++	dev_t base;
++	int result, n;
++
++	/* J10 uses the L1/L5 buffers in the dedicated pool only. */
++	gps_dl_reserved_mem_init();
++	if (!gps_dl_reserved_mem_is_ready())
++		return -ENOMEM;
++
++	result = gps_dl_ctx_links_init();
++	if (result)
++		goto unmap;
++
++	result = gps_dl_ctrld_init();
++	if (result)
++		goto links;
++
++	result = gps_dl_irq_init();
++	if (result)
++		goto thread;
++
++	result = alloc_chrdev_region(&base, gps_dl_devno_minor,
+@@ -343,52 +333,13 @@
+-
+-	gps_dl_devno_major = MAJOR(devno);
+-
+-	if (result < 0) {
+-		GDL_LOGE_INI("fail to get major %d\n", gps_dl_devno_major);
+-		return;
+-	}
+-
+-	GDL_LOGD_INI("success to get major %d\n", gps_dl_devno_major);
+-
+-	for (link_id = 0; link_id < GPS_DATA_LINK_NUM; link_id++) {
+-		devno = MKDEV(gps_dl_devno_major, gps_dl_devno_minor + link_id);
+-		p_dev = gps_dl_device_get(link_id);
+-		p_dev->devno = devno;
+-		result = gps_dl_cdev_setup(p_dev, link_id);
+-		if (result) {
+-			/* error happened */
+-			gps_dl_devices_exit();
+-			return;
+-		}
+-	}
+-
+-#if GPS_DL_HAS_MCUDL
+-	result = gps_mcudl_devices_init();
+-	if (result) {
+-		gps_dl_devices_exit();
+-		return;
+-	}
+-#endif
+-
+-	gps_dl_reserved_mem_init();
+-	gps_dl_ctx_links_init();
+-#if GPS_DL_HAS_MCUDL
+-	gps_mcudl_device_context_init();
+-#endif
+-#ifdef GPS_DL_HAS_MCUDL_HAL_STAT
+-	gps_mcudl_stat_lp_ctx_init();
+-	gps_mcudl_stat_mcu_ctx_init();
+-#endif
+-
+-#if GPS_DL_MOCK_HAL
+-	gps_dl_mock_init();
+-#endif
+-
+-#if GPS_DL_HAS_CTRLD
+-	gps_dl_ctrld_init();
+-#endif
+-
+-#if (!(GPS_DL_NO_USE_IRQ || GPS_DL_HW_IS_MOCK))
+-	/* must after gps_dl_ctx_links_init */
+-	gps_dl_irq_init();
+-#endif
++	if (result)
++		goto irqs;
++
++	gps_dl_devno_major = MAJOR(base);
++	for (n = 0; n < GPS_DATA_LINK_NUM; n++) {
++		dev = gps_dl_device_get(n);
++		dev->devno = base + n;
++		result = gps_dl_cdev_setup(dev, n);
++		if (result)
++			goto devices;
++	}
++
++	gps_dl_update_status_for_md_blanking(false);
+@@ -396 +346,0 @@
+-
+@@ -398,4 +348,18 @@
+-
+-#if GPS_DL_GET_INFO_FROM_NODE
+-	gps_dl_info_node_setup();
+-#endif
++	smp_store_release(&gps_dl_links_ready, true);
++	return 0;
++
++devices:
++	while (n > 0) {
++		n--;
++		gps_dl_cdev_cleanup(gps_dl_device_get(n), n);
++	}
++	unregister_chrdev_region(base, GPS_DATA_LINK_NUM);
++irqs:
++	gps_dl_irq_deinit();
++thread:
++	gps_dl_ctrld_deinit();
++links:
++	gps_dl_ctx_links_deinit();
++unmap:
++	gps_dl_reserved_mem_deinit();
++	return result;
+@@ -413,5 +377,3 @@
+-	gps_dl_devices_init();
+-	/* GDL_ASSERT(false, 0, "test assert"); */
+-	return 0;
+-}
+-
++	return gps_dl_linux_plat_drv_register();
++}
++
+--- a/linux/gps_dl_linux.c
++++ b/linux/gps_dl_linux.c
+@@ -46,4 +46,3 @@
+-		if (irq_id == 0) {
+-			GDL_LOGE_INI("i = %d, irq_id = %d, name = %s, bypass",
+-				i, irq_id, p_irqs[i].cfg.name);
+-			continue;
++		if (irq_id <= 0) {
++			i_ret = -EINVAL;
++			goto unwind;
+@@ -56,2 +55,4 @@
+-		else
+-			return -1;
++		else {
++			i_ret = -EINVAL;
++			goto unwind;
++		}
+@@ -62 +63 @@
+-		sys_irq_flags |= IRQF_ONESHOT;
++		sys_irq_flags |= IRQF_ONESHOT | IRQF_NO_AUTOEN;
+@@ -73,5 +74,2 @@
+-		if (i_ret) {
+-			/* show error log */
+-			/* return i_ret; */
+-			continue; /* not stop even fail */
+-		}
++		if (i_ret)
++			goto unwind;
+@@ -79,0 +78 @@
++		p_irqs[i].wake_enabled = !i_ret;
+@@ -85,2 +83,0 @@
+-		/* The init status is unmask, mask them here */
+-		gps_dl_irq_mask(irq_id, GPS_DL_IRQ_CTRL_FROM_THREAD);
+@@ -91,0 +89,4 @@
++
++unwind:
++	gps_dl_linux_irqs_unregister(p_irqs, i);
++	return i_ret;
+@@ -98 +99 @@
+-	for (i = 0; i < irq_num; i++) {
++	for (i = irq_num - 1; i >= 0; i--) {
+@@ -100,2 +101,4 @@
+-			irq_id = gps_dl_linux_irq_index_to_id(p_irqs[i].cfg.index);
+-			/* assert irq_id = p_irqs[i].reg_irq_id */
++			irq_id = p_irqs[i].reg_irq_id;
++			if (p_irqs[i].wake_enabled)
++				disable_irq_wake(irq_id);
++			p_irqs[i].wake_enabled = false;
+--- a/linux/gps_dl_linux_plat_drv.c
++++ b/linux/gps_dl_linux_plat_drv.c
+@@ -20,0 +21,5 @@
++#include <linux/sizes.h>
++
++#if GPS_DL_HAS_MCUDL || GPS_DL_CONN_EMI_MERGED || GPS_DL_SET_EMI_MPU_CFG || !GPS_DL_GET_RSV_MEM_IN_MODULE
++#error Unexpected v010 memory configuration
++#endif
+@@ -441 +446 @@
+-		okay = true;
++		okay = !!p_entry->host_virt_addr;
+@@ -468,0 +474,5 @@
++	if (!of_device_is_compatible(np, "mediatek,gps-reserve-memory") ||
++	    !of_property_present(np, "no-map") || of_property_present(np, "reusable")) {
++		of_node_put(np);
++		return -EINVAL;
++	}
+@@ -482 +492 @@
+-static int gps_dl_get_reserved_memory_lk(struct device *dev)
++static int __maybe_unused gps_dl_get_reserved_memory_lk(struct device *dev)
+@@ -576,12 +586,12 @@
+-	bool okay = false;
+-
+-	GDL_LOGW_INI("compatible = %s", (char *)pdev->dev.of_node->properties->value);
+-#if GPS_DL_HAS_MCUDL
+-	gps_mcudl_set_emi_layout_in_probe((const char *)pdev->dev.of_node->properties->value);
+-#endif
+-
+-#if (GPS_DL_CONN_EMI_MERGED)
+-	/* always from lk2 */
+-	gps_not_allocate_emi_from_lk2 = 0;
+-	gps_dl_get_reserved_memory_from_conninfra_drv();
+-#else
++	int ret;
++
++	static_assert(GPS_DL_IRQ_NUM == 7);
++	static_assert(sizeof(struct gps_dl_reserved_mem_layout) <= SZ_1M);
++	if (!of_machine_is_compatible("xiaomi,cezanne") ||
++	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6885-gps"))
++		return -ENODEV;
++	GDL_LOGW_INI("probing %pOF", pdev->dev.of_node);
++	/* J10 uses a dedicated dynamic pool. Reject alternate LK layouts. */
++	if (of_property_present(pdev->dev.of_node, "emi-addr") ||
++	    of_property_present(pdev->dev.of_node, "emi-size"))
++		return -EINVAL;
+@@ -589,26 +599,12 @@
+-
+-#if (GPS_DL_GET_RSV_MEM_IN_MODULE)
+-	if (gps_dl_get_reserved_memory_lk(&pdev->dev) < 0)
+-		gps_dl_get_reserved_memory(&pdev->dev);
+-	else
+-		gps_not_allocate_emi_from_lk2 = 0;
+-#endif
+-#endif
+-
+-#if (GPS_DL_CONN_EMI_MERGED)
+-	/* get reserved_mem fail, probe shouldn't going*/
+-	if (!gIfGetRsvMemOk)
+-		return -1;
+-#endif
+-
+-	gps_dl_get_iomem_by_name(pdev, "conn_infra_base", &g_gps_dl_iomem_arrary[0]);
+-	gps_dl_get_iomem_by_name(pdev, "conn_gps_base", &g_gps_dl_iomem_arrary[1]);
+-#if GPS_DL_HAS_MCUDL
+-	gps_dl_get_iomem_by_name(pdev, "conn_dyn_base", &g_gps_dl_iomem_arrary[2]);
+-#endif
+-	okay = gps_dl_get_iomem_by_name(pdev, "status_dummy_cr", &g_gps_dl_status_dummy_cr);
+-	if (okay)
+-		gps_dl_update_status_for_md_blanking(false);
+-
+-	/* TIA 1 */
+-	gps_dl_get_iomem_by_name(pdev, "tia_gps", &g_gps_dl_tia1_gps);
++	ret = gps_dl_get_reserved_memory(&pdev->dev);
++	if (ret)
++		return ret;
++	if (gGpsRsvMemSize != SZ_1M || !IS_ALIGNED(gGpsRsvMemPhyBase, SZ_1M) ||
++	    gGpsRsvMemPhyBase < 0x40000000ULL || gGpsRsvMemPhyBase > 0xc0000000ULL - SZ_1M)
++		return -ERANGE;
++
++	if (!gps_dl_get_iomem_by_name(pdev, "conn_infra_base", &g_gps_dl_iomem_arrary[0]) ||
++	    !gps_dl_get_iomem_by_name(pdev, "conn_gps_base", &g_gps_dl_iomem_arrary[1]) ||
++	    !gps_dl_get_iomem_by_name(pdev, "status_dummy_cr", &g_gps_dl_status_dummy_cr) ||
++	    !gps_dl_get_iomem_by_name(pdev, "tia_gps", &g_gps_dl_tia1_gps))
++		return -ENODEV;
+@@ -632 +628 @@
+-			continue;
++			return irq ?: -EINVAL;
+@@ -642,5 +638,5 @@
+-		GDL_LOGE_INI("devm_pinctrl_get fail");
+-	else {
+-		gps_dl_pinctrl_context_init();
+-		gps_dl_pinctrl_show_info();
+-	}
++		return PTR_ERR(g_gps_dl_pinctrl_ptr);
++	gps_dl_pinctrl_context_init();
++	for (i = 0; i < GPS_DL_PINCTRL_STATE_CNT; i++)
++		if (!g_gps_dl_pinctrl_state_struct_list[i])
++			return -ENOENT;
+@@ -653 +649,7 @@
+-	gps_dl_device_context_init();
++	ret = gps_dl_device_context_init();
++	if (ret) {
++		platform_set_drvdata(pdev, NULL);
++		p_each_dev0->private_data = NULL;
++		p_each_dev1->private_data = NULL;
++		return ret;
++	}
+@@ -669,0 +672 @@
++	gps_dl_device_context_deinit();
+@@ -670,0 +674 @@
++	gps_dl_device_get(GPS_DATA_LINK_ID1)->private_data = NULL;
+@@ -710,0 +715 @@
++		.suppress_bind_attrs = true,
+@@ -817,2 +822,4 @@
+-	/* if (result) */
+-	GDL_LOGW_INI("platform_driver_register, ret(%d)\n", result);
++	if (result) {
++		gps_dl_wake_lock_deinit();
++		return result;
++	}
+@@ -821,2 +828,2 @@
+-	/* if (result) */
+-	GDL_LOGW_INI("driver_create_file, ret(%d)\n", result);
++	if (result)
++		GDL_LOGW_INI("optional driver flag unavailable: %d", result);
+--- a/linux/gps_dl_linux_reserved_mem.c
++++ b/linux/gps_dl_linux_reserved_mem.c
+@@ -103 +103 @@
+-	gps_icap_probe();
++	/* Only expose the two J10 data links during bring-up. */
+--- a/linux/gps_dl_osal.c
++++ b/linux/gps_dl_osal.c
+@@ -41,2 +41,2 @@
+-	if (pThread->pThread == NULL)
+-		return -1;
++	if (IS_ERR(pThread->pThread))
++		return PTR_ERR(pThread->pThread);
+--- a/linux/gps_each_device.c
++++ b/linux/gps_each_device.c
+@@ -150,0 +151,2 @@
++	if (!smp_load_acquire(&gps_dl_links_ready))
++		return -ENODEV;
+@@ -624 +626,4 @@
+-		return -1;
++		result = PTR_ERR(dev->cls);
++		dev->cls = NULL;
++		cdev_del(&dev->cdev);
++		return result;
+@@ -631 +636,4 @@
+-		return -1;
++		result = PTR_ERR(dev->dev);
++		dev->dev = NULL;
++		gps_dl_cdev_cleanup(dev, index);
++		return result;
+--- a/linux/inc/gps_each_device.h
++++ b/linux/inc/gps_each_device.h
+@@ -70 +70,2 @@
+-void gps_dl_device_context_init(void);
++int gps_dl_device_context_init(void);
++extern bool gps_dl_links_ready;
