@@ -1,4 +1,4 @@
-# J10 test 092-096 fixed 9 V PD checks
+# J10 test 092-097 fixed 9 V PD checks
 
 Device: Cezanne (M2006J10C), 6.18.39-android17-6-g17b650a4e41b-ab17093686-4k,
 SELinux enforcing, KernelSU `su`. Boot partition unchanged in every step:
@@ -79,10 +79,49 @@ re-attach at 118.91 s. Android `isPlugged` went `2` (PC) → `0` (27.003) →
 `2` (27.159) only once for the 9 V plug, and `Quick Charge type = 1` at
 29.387, `= 0` at 36.405.
 
+## Screen-doze sustained 9 V window (096 + window sampler)
+
+Sampler `/data/local/tmp/window-097.sh` (1 Hz, reads took ~1.5 s per row),
+started on PC SDP (295 s), 9 V charger plugged at ~320.8 s, unplugged at
+~495.8 s, PC re-attached at 499.5 s. Screen was put to Doze/AOD during the
+9 V window (backlight 271, later read back as `mWakefulness=Dozing`).
+
+* Attach: PD 9 V contract (`9000000/1500000`, online=1) from 323.34 s to
+  493.97 s; `usb` `USB_PD quick=1 mv=9000` from 323.75 s; AICR/ICHG
+  ramped 500 → 1500 mA by ~340 s. (j10-mi published `online=1` once at
+  321.795 s; the PC unplug was held 2 s by the 096 hold.)
+* Limits over the window: AICR/ICHG 1500 mA, VBUS 8.76–8.79 V, IBUS
+  932–1030 mA, battery net +1.38…+1.40 A, battery temp 41.2–41.3 °C,
+  junction 54–58 °C. No `limit update failed` / `Failed to restore safe
+  AICR` and no PD drop.
+* CAR integral, 329.22 → 493.97 s: `coulomb_get` −311 → +324 (0.1 mAh
+  units), ΔCAR 635 = 63.5 mAh over 164.75 s → **average net current
+  ≈ 1388 mA**, matching the per-sample battery current (~+1.39 A).
+* Unplug at 495.79 s: `j10-mi` `Unknown` 496.008 s, published offline at
+  498.024 s (2 s hold); PC attach 499.50 s gave 5 V PD / SDP, AICR/ICHG
+  500 mA, battery net −0.65…−0.86 A; CAR 330 → 273 over 496–533 s
+  (≈ −0.57 A average net drain).
+
+## Suspend/resume on the 9 V charger: not exercised
+
+`/sys/power/suspend_stats/{success,fail}` were 0/0 for the whole 096 boot
+and dmesg had no `PM: suspend` / `suspend entry` lines. A direct check in
+the current state (screen off twice, 25 s and 40 s) left
+`mWakefulness=Dozing` with the `dream:doze` wake lock held and the display
+suspend blocker active; the device never entered kernel suspend (AOD on).
+So the "suspend" phase only covered Doze, not STR; suspend/resume with a
+live PD contract is still untested.
+
 ## Not verified in this round
 
-* User confirmation of the on-screen animation and sound count on 096.
-* Screen-off sustained charging window and CAR integral.
-* Suspend/resume while on the 9 V charger.
+* User confirmation of the on-screen animation and sound count on 096 —
+  confirmed by user: "只响一次" (single animation and single sound).
+* True kernel suspend/STR on the 9 V charger (only Doze was reached; see
+  above). Needs AOD off / screen fully off with no sampler running.
+* Sustained 9 V window with the screen truly off (measured window was
+  Doze/AOD).
+* Natural thermal fallback at the 50.0 °C gate (not reached; max battery
+  temp 41.7 °C on 095/096; the 40.0 °C gate fallback on 093 is recorded
+  above).
 * Non-PD 5 V DCP charger.
 * Whether stock 4.14 shows the same two attach animations on this charger.
