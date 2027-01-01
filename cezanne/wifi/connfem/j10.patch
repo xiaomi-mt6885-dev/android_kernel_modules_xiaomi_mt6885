@@ -1,0 +1,184 @@
+--- a/connfem_module.c
++++ b/connfem_module.c
+@@ -134,0 +135 @@ static const struct file_operations conn
++	.owner = THIS_MODULE,
+@@ -162,0 +164,2 @@ void *cfm_ctx[CONNFEM_TYPE_NUM] = {
++/* Keep the standalone J10 test away from firmware and pinctrl. */
++static bool registration_only = true;
+@@ -835,0 +839,3 @@ static int connfem_plat_probe(struct pla
++	if (registration_only)
++		return -ENODEV;
++
+@@ -931,0 +938,11 @@ probe_end:
++/* A file-backed context may exist without a bound platform device. */
++static void connfem_release_context(void)
++{
++	struct connfem_context_ops *ops = connfem_ctx;
++
++	if (ops)
++		ops->free(connfem_ctx);
++	connfem_ctx = NULL;
++	connfem_cdev_ctx.cfm = NULL;
++}
++
+@@ -938,2 +954,0 @@ static void connfem_plat_remove(struct p
+-	struct connfem_context_ops *ops = NULL;
+-
+@@ -960,3 +975 @@ static void connfem_plat_remove(struct p
+-	ops = (struct connfem_context_ops *)connfem_ctx;
+-	ops->free(connfem_ctx);
+-	connfem_ctx = NULL;
++	connfem_release_context();
+@@ -976,3 +989,12 @@ static int __init connfem_mod_init(void)
+-	pr_info("Internal load: %d", connfem_is_internal());
+-
+-	cfm_cfg_process(config_file);
++	if (registration_only) {
++		/* Reject a match before the driver core can apply default pins. */
++		struct device_node *np = of_find_matching_node(NULL, connfem_of_ids);
++
++		if (np) {
++			of_node_put(np);
++			return -EOPNOTSUPP;
++		}
++	} else {
++		pr_info("Internal load: %d", connfem_is_internal());
++		cfm_cfg_process(config_file);
++	}
+@@ -991 +1012,0 @@ static int __init connfem_mod_init(void)
+-	/* Platform device */
+@@ -993,5 +1014,2 @@ static int __init connfem_mod_init(void)
+-	if (ret < 0) {
+-		pr_info("ConnFem platform driver registration failed: %d",
+-				ret);
+-		goto mod_init_err_skip_free;
+-	}
++	if (ret)
++		goto free_context;
+@@ -999,2 +1016,0 @@ static int __init connfem_mod_init(void)
+-	/* Char Device: Dynamic allocate Major number */
+-	connfem_cdev_ctx.devId = MKDEV(connfem_major, 0);
+@@ -1002,6 +1018,3 @@ static int __init connfem_mod_init(void)
+-							  CONNFEM_DRIVER_NAME);
+-	if (ret < 0) {
+-		pr_info("ConnFem alloc chrdev region failed: %d", ret);
+-		ret = -20;
+-		goto mod_init_err_skip_free;
+-	}
++				  CONNFEM_DRIVER_NAME);
++	if (ret)
++		goto unregister_driver;
+@@ -1009 +1021,0 @@ static int __init connfem_mod_init(void)
+-	pr_info("ConnFem DevID major %d", connfem_major);
+@@ -1011,2 +1022,0 @@ static int __init connfem_mod_init(void)
+-	/* Char Device: Create class */
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6,4,0))
+@@ -1014,3 +1023,0 @@ static int __init connfem_mod_init(void)
+-#else
+-	connfem_cdev_ctx.class = class_create(THIS_MODULE, CONNFEM_DRIVER_NAME);
+-#endif
+@@ -1018,13 +1025,2 @@ static int __init connfem_mod_init(void)
+-		pr_info("ConnFem create class failed");
+-		ret = -30;
+-		goto mod_init_err;
+-	}
+-
+-	/* Char Device: Create device */
+-	connfem_cdev_ctx.chrdev = device_create(connfem_cdev_ctx.class, NULL,
+-						connfem_cdev_ctx.devId, NULL,
+-						CONNFEM_DRIVER_NAME);
+-	if (!connfem_cdev_ctx.chrdev) {
+-		pr_info("ConnFem create device failed");
+-		ret = -40;
+-		goto mod_init_err;
++		ret = PTR_ERR(connfem_cdev_ctx.class);
++		goto unregister_region;
+@@ -1033 +1029 @@ static int __init connfem_mod_init(void)
+-	/* Char Device: Init device */
++	/* Set up the file operations before publishing the device uevent. */
+@@ -1036,2 +1031,0 @@ static int __init connfem_mod_init(void)
+-
+-	/* Char Device: Add device, visible from file system hereafter */
+@@ -1039,6 +1033,3 @@ static int __init connfem_mod_init(void)
+-				   CONNFEM_DEV_NUM);
+-	if (ret < 0) {
+-		pr_info("ConnFem add device failed");
+-		ret = -50;
+-		goto mod_init_err;
+-	}
++		       CONNFEM_DEV_NUM);
++	if (ret)
++		goto destroy_class;
+@@ -1046,7 +1037,6 @@ static int __init connfem_mod_init(void)
+-	pr_info("%s, ret: %d", __func__, ret);
+-	return ret;
+-
+-mod_init_err:
+-	if (connfem_cdev_ctx.chrdev) {
+-		device_destroy(connfem_cdev_ctx.class, connfem_cdev_ctx.devId);
+-		connfem_cdev_ctx.chrdev = NULL;
++	connfem_cdev_ctx.chrdev = device_create(connfem_cdev_ctx.class, NULL,
++						connfem_cdev_ctx.devId, NULL,
++						CONNFEM_DRIVER_NAME);
++	if (IS_ERR(connfem_cdev_ctx.chrdev)) {
++		ret = PTR_ERR(connfem_cdev_ctx.chrdev);
++		goto delete_cdev;
+@@ -1055,4 +1045,3 @@ mod_init_err:
+-	if (connfem_cdev_ctx.class) {
+-		class_destroy(connfem_cdev_ctx.class);
+-		connfem_cdev_ctx.class = NULL;
+-	}
++	pr_info("ConnFem major=%u registration_only=%d\n",
++		connfem_major, registration_only);
++	return 0;
+@@ -1059,0 +1049,5 @@ mod_init_err:
++delete_cdev:
++	cdev_del(&connfem_cdev_ctx.cdev);
++destroy_class:
++	class_destroy(connfem_cdev_ctx.class);
++unregister_region:
+@@ -1061,3 +1055,5 @@ mod_init_err:
+-
+-mod_init_err_skip_free:
+-	pr_info("%s, failed: %d", __func__, ret);
++unregister_driver:
++	platform_driver_unregister(&connfem_plat_drv);
++free_context:
++	connfem_release_context();
++	pr_err("ConnFem initialization failed: %d\n", ret);
+@@ -1069,2 +1065 @@ static void __exit connfem_mod_exit(void
+-	pr_info("%s", __func__);
+-
++	device_destroy(connfem_cdev_ctx.class, connfem_cdev_ctx.devId);
+@@ -1072,11 +1067 @@ static void __exit connfem_mod_exit(void
+-
+-	if (connfem_cdev_ctx.chrdev) {
+-		device_destroy(connfem_cdev_ctx.class, connfem_cdev_ctx.devId);
+-		connfem_cdev_ctx.chrdev = NULL;
+-	}
+-
+-	if (connfem_cdev_ctx.class) {
+-		class_destroy(connfem_cdev_ctx.class);
+-		connfem_cdev_ctx.class = NULL;
+-	}
+-
++	class_destroy(connfem_cdev_ctx.class);
+@@ -1084 +1068,0 @@ static void __exit connfem_mod_exit(void
+-
+@@ -1085,0 +1070 @@ static void __exit connfem_mod_exit(void
++	connfem_release_context();
+@@ -1088,11 +1073,3 @@ static void __exit connfem_mod_exit(void
+-/* XAGA-PORT: Android init 把 modules.load 里任何一次 insmod 失败当成致命错误。
+- * 厂商 init 的失败分支（chrdev/class 冲突等）在 bring-up 阶段只记录，不让 insmod
+- * 返回错误；驱动内部仍会按自己的状态机决定 probe 是否继续。 */
+-static int __init connfem_mod_init_xaga_safe(void)
+-{
+-	int __ret = connfem_mod_init();
+-	if (__ret)
+-		pr_err("%s: init returned %d, kept loaded for bring-up\n", __func__, __ret);
+-	return 0;
+-}
+-module_init(connfem_mod_init_xaga_safe);
++module_param(registration_only, bool, 0444);
++MODULE_PARM_DESC(registration_only, "Skip firmware and reject FEM DT bindings");
++module_init(connfem_mod_init);
