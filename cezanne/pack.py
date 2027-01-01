@@ -26,6 +26,8 @@ parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
 parser.add_argument('--btif', action='store_true',
                     help='Register the J10 BTIF transport and clock without starting the radio')
+parser.add_argument('--gps-memory', action='store_true',
+                    help='Link the MT6885 GPS node to its existing reserved memory')
 parser.add_argument('--board-temp', action='store_true',
                     help='Expose the J10 board, connector and charger temperatures')
 parser.add_argument('--radio-core', action='store_true',
@@ -318,11 +320,16 @@ if args.imx682:
 if args.scp_supply:
     from sensors import dt as scp_dt
     scp_dt.patch(dt)
+if args.gps_memory:
+    from gps import dt as gps_dt
+    gps_dt.prepare_base(dt)
 overlay = (src / 'dtbo.img').read_bytes()
 size, offset = struct.unpack_from('>II', overlay, 32)
 (out / 'overlay.dtbo').write_bytes(overlay[offset:offset+size])
 merged = out / 'merged.dtb'
 sp.check_call(['fdtoverlay', '-i', dt, '-o', merged, out / 'overlay.dtbo'])
+if args.gps_memory:
+    gps_dt.check(merged)
 if args.peripherals:
     fan_dt.check(merged)
     if args.imx682:

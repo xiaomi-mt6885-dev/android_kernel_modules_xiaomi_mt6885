@@ -53,6 +53,9 @@ bash cezanne/conn-clock.sh
 BTIF_OUT="$OUT/btif" bash cezanne/bt/build-btif.sh
 cp "$OUT/btif/ko/"{j10-btif-clock,btif_drv}.ko "$OUT/ko/"
 radio_args=()
+if [[ ${J10_GPS_MEMORY:-0} == 1 ]]; then
+    radio_args+=(--gps-memory)
+fi
 if [[ ${J10_RADIO_CORE:-0} == 1 ]]; then
     REGDB_OUT="$OUT/regdb" bash cezanne/wifi/stage-regdb.sh "$J10_REGDB_DEB"
     RADIO_CORE_OUT="$OUT/radio-core" bash cezanne/wifi/build-core.sh

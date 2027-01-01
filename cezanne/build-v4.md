@@ -53,3 +53,21 @@ This path uses the MT6360 ADC and the AP AUXADC from the modem build. It
 adds two ADC consumers to the base DT in vendor_boot. The overlay and
 the Android vendor partition stay unchanged. The driver only measures
 temperatures. CPU and GPU protection and charger policy are separate.
+
+## GPS reserved memory
+
+Set `J10_GPS_MEMORY=1` or pass `--gps-memory` to pack.py to connect
+the MT6885 GPS node to the existing 1 MiB no-map reservation. The v010
+module looks up `memory-region` on J10 when LK supplies no EMI address.
+The base DT in vendor_boot gets a phandle and a reference. Allocation
+stays dynamic. The stock overlay is unchanged. Run the offline checks
+on either a regular or a GPS-enabled build with the following command.
+
+```sh
+python3 -B cezanne/gps/test-dt.py "$OUT/cezanne.dtb" "$OUT/overlay.dtbo"
+```
+
+The checks cover the merged tree, four register ranges, seven IRQs and
+the L1/L5 pin states observed on J10. They do not establish runtime
+allocation, memory protection, firmware startup or a location fix.
+This option does not include or load a GPS or ConnInfra module.
