@@ -72,6 +72,11 @@ fi
 CAMERA_OUT="$OUT/camera" bash cezanne/camera/build.sh
 bash cezanne/modem.sh
 power_args=()
+if [[ ${J10_FIXED_PD:-0} == 1 ]]; then
+    PD_OUT="$OUT/fixed-pd" bash cezanne/charge/pd/build.sh
+    cp "$OUT/fixed-pd/ko/"{mt6360_charger,j10-tcpm,j10-micharge}.ko "$OUT/ko/"
+    power_args+=(--fixed-pd)
+fi
 if [[ ${J10_GM30_RESTORE:-0} == 1 ]]; then
     power_args+=(--gm30-restore)
 fi

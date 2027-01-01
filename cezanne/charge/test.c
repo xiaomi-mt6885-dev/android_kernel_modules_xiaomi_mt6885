@@ -35,7 +35,8 @@ typedef unsigned int u32;
 #define mod_delayed_work(q, w, d) (delay_ms = (d))
 #define power_supply_get_drvdata(p) ((p)->mci)
 #define power_supply_changed(p) (++events)
-#define power_supply_get_by_name(n) (battery ? &psy : NULL)
+#define power_supply_get_by_name(n) (!strcmp(n, "tcpm-source-psy-5-004e") ? \
+	(pd_present ? &tcpm : NULL) : (battery ? &psy : NULL))
 #define power_supply_put(p) ((void)0)
 #define dev_get_drvdata(d) ((d)->mci)
 #define of_find_node_by_path(n) (!strcmp((n), "/i2c9@11CB1000/xmusb350-charger@35") ? &node : NULL)
@@ -62,6 +63,7 @@ enum power_supply_property {
 enum {
 	POWER_SUPPLY_USB_TYPE_UNKNOWN, POWER_SUPPLY_USB_TYPE_SDP,
 	POWER_SUPPLY_USB_TYPE_DCP, POWER_SUPPLY_USB_TYPE_CDP,
+	POWER_SUPPLY_USB_TYPE_C, POWER_SUPPLY_USB_TYPE_PD, POWER_SUPPLY_USB_TYPE_PD_PPS,
 	POWER_SUPPLY_STATUS_UNKNOWN, POWER_SUPPLY_STATUS_DISCHARGING, POWER_SUPPLY_STATUS_NOT_CHARGING,
 	POWER_SUPPLY_STATUS_CHARGING, POWER_SUPPLY_STATUS_FULL, POWER_SUPPLY_CHARGE_TYPE_FAST,
 	POWER_SUPPLY_CHARGE_TYPE_TRICKLE, POWER_SUPPLY_CHARGE_TYPE_NONE,
@@ -69,6 +71,7 @@ enum {
 
 struct mutex { bool locked; };
 struct delayed_work {};
+struct notifier_block {};
 struct power_supply_desc {};
 struct device_node {};
 struct iio_channel { int id; };
@@ -89,7 +92,10 @@ struct linear_range { unsigned int lo, hi, step; };
 static struct device_node node;
 static struct i2c_adapter adapter = {9};
 static struct i2c_client client_fake = { { NULL, &node }, &adapter, 0x35 };
-static struct power_supply psy;
+static struct power_supply psy, tcpm;
+static bool pd_present, lose_pd;
+static int pd_kind, pd_uv, pd_on, pd_ua, bat_uv, jc_raw;
+static struct iio_channel junction;
 static struct device dev;
 static struct iio_channel adc, ibus;
 static bool change_aicr;
@@ -150,7 +156,18 @@ static int power_supply_get_property(struct power_supply *bat, int prop,
 {
 	if (prop == supply_err)
 		return -EIO;
+	if (bat == &tcpm) {
+		switch (prop) {
+		case POWER_SUPPLY_PROP_ONLINE: v->intval = pd_on; break;
+		case POWER_SUPPLY_PROP_VOLTAGE_NOW: v->intval = pd_uv; break;
+		case POWER_SUPPLY_PROP_CURRENT_NOW: v->intval = pd_ua; break;
+		case POWER_SUPPLY_PROP_USB_TYPE: v->intval = pd_kind; break;
+		default: assert(0);
+		}
+		return 0;
+	}
 	switch (prop) {
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW: v->intval = bat_uv; break;
 	case POWER_SUPPLY_PROP_STATUS: return mt6360_charger_get_property(bat, prop, v);
 	case POWER_SUPPLY_PROP_TEMP: v->intval = temp; break;
 	case POWER_SUPPLY_PROP_PRESENT: v->intval = present; break;
@@ -167,7 +184,16 @@ static int iio_read_channel_processed(struct iio_channel *ch, int *v)
 		regs[0x313] = 0;
 	if (unplug_adc)
 		regs[0x3e7] = 0;
+	if (lose_pd)
+		pd_on = 0;
 	return adc_err;
+}
+
+static int iio_read_channel_raw(struct iio_channel *ch, int *v)
+{
+	assert(ch == &junction);
+	*v = jc_raw;
+	return jc_raw < 0 ? -EIO : 0;
 }
 
 #include "driver.inc"
@@ -203,6 +229,7 @@ static void setup(int start, bool j10)
 	jiffies = ULONG_MAX - 3400;
 	adc_err = events = read_err = write_err = writes = xm_reads = unplug_adc = 0;
 	supply_err = -1;
+	pd_present = lose_pd = false;
 	present = health = battery = 1;
 	client_fake.dev.driver = NULL;
 	xm_status = 5;
@@ -519,8 +546,154 @@ static void check_input_adc(void)
 	puts("PASS J10 live input ADC, attach changes, scaling race, SDP recheck and suspend");
 }
 
+static void setup_pd(void)
+{
+	setup(500000, true);
+	state.fixed_pd = true;
+	state.vinovp = 11000000;
+	state.junction = &junction;
+	assert(!mt6360_chg_init_setting(&state));
+	assert((regs[0x361] & 0x60) == 0x40);
+	assert(j10_pd_ovp(&state));
+	pd_present = 1;
+	pd_kind = POWER_SUPPLY_USB_TYPE_PD;
+	pd_on = 1;
+	pd_uv = 9000000;
+	pd_ua = 1500000;
+	uv = 8820000;
+	jc_raw = 110;
+	bat_uv = 3800000;
+	assert(tick(false, 0) == 500000);
+}
+
+static int ichg(void)
+{
+	return get(POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT);
+}
+
+static void full_pd(void)
+{
+	int i;
+
+	setup_pd();
+	assert(tick(true, 350) == 500000);
+	assert(state.psy_usb_type == POWER_SUPPLY_USB_TYPE_PD);
+	assert(tick(true, 1199) == 500000);
+	assert(tick(true, 1) == 700000 && ichg() == 700000);
+	for (i = 900000; i <= 1500000; i += 200000)
+		assert(tick(true, 1000) == i && ichg() == i);
+	assert(tick(true, 1000) == 1500000);
+	assert(get(POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE) == 4450000);
+}
+
+static void check_pd(void)
+{
+	int i;
+
+	/* Even the same adapter is a new contract after a Type-C change. */
+	full_pd();
+	pd_ua = 850000;
+	assert(tick(true, 1) == 500000 && ichg() == 500000);
+	assert(tick(true, 1200) == 700000 && ichg() == 700000);
+	assert(tick(true, 1000) == 850000 && ichg() == 800000);
+	pd_kind = POWER_SUPPLY_USB_TYPE_C;
+	uv = 5000000;
+	assert(tick(true, 20) == 500000 && ichg() == 500000);
+	assert(tick(true, 2000) == 500000);
+	assert(tick(true, 2000) == 1000000 && ichg() == 500000);
+	full_pd();
+	assert(!mt6360_charger_suspend(&dev));
+	assert(ichg() == 500000 && get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) == 500000);
+	assert(!mt6360_charger_resume(&dev));
+	assert(tick(true, 1000) == 500000);
+	full_pd();
+	regs[0x3e7] = 0;
+	assert(tick(false, 0) == 500000 && ichg() == 500000);
+	assert(!state.pwr_rdy && state.psy_usb_type == POWER_SUPPLY_USB_TYPE_UNKNOWN);
+	regs[0x3e7] = BIT(4);
+	xm_status = 3;
+	regs[0x327] = 2 << 4;
+	pd_kind = POWER_SUPPLY_USB_TYPE_C;
+	uv = 4800000;
+	assert(tick(false, 100) == 500000 && tick(true, 350) == 500000);
+	assert(tick(true, 3000) == 500000 && ichg() == 500000);
+	assert(state.psy_usb_type == POWER_SUPPLY_USB_TYPE_SDP);
+	puts("PASS fixed PD ramp, contract reduction, suspend, detach and host reconnect");
+
+	full_pd();
+	assert(!set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 890000));
+	assert(get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) == 850000 && ichg() == 800000);
+	assert(!set(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, 300000));
+	assert(get(POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) == 300000 && ichg() == 500000);
+	assert(tick(true, 1000) == 300000 && ichg() == 500000);
+	for (i = 0; i < 33; i++) {
+		full_pd();
+		switch (i) {
+		case 0: pd_present = false; break;
+		case 1: pd_kind = POWER_SUPPLY_USB_TYPE_PD_PPS; break;
+		case 2: pd_on = 0; break;
+		case 3: pd_uv = 5000000; break;
+		case 4: pd_ua = 500000; break;
+		case 5: uv = 8249999; break;
+		case 6: uv = 9750001; break;
+		case 7: jc_raw = 139; break;
+		case 8: jc_raw = 76; break;
+		case 9: jc_raw = -1; break;
+		case 10: temp = 400; break;
+		case 11: temp = 149; break;
+		case 12: bat_uv = 3499999; break;
+		case 13: bat_uv = 4200000; break;
+		case 14: health = 0; break;
+		case 15: present = 0; break;
+		case 16: regs[0x361] = 0x20; break;
+		case 17: read_err = 0x361; break;
+		case 18: regs[0x3e0] |= MT6360_MIVR_EVT_MASK; break;
+		case 19: regs[0x3e0] |= MT6360_CHG_TREG_MASK; break;
+		case 20: regs[0x311] |= MT6360_OPA_MODE_MASK; break;
+		case 21: regs[0x312] = 0; break;
+		case 22: xm_status = 0x105; break;
+		case 23: xm_status = 3; break;
+		case 24: xm_status = 6; break;
+		case 25: regs[0x327] = 2 << 4; break;
+		case 26: supply_err = POWER_SUPPLY_PROP_CURRENT_NOW; break;
+		case 27: adc_err = -EIO; break;
+		case 28: unplug_adc = true; break;
+		case 29: lose_pd = true; break;
+		case 30: pd_uv = 12000000; break;
+		case 31: pd_on = 2; break;
+		case 32: pd_kind = POWER_SUPPLY_USB_TYPE_UNKNOWN; break;
+		}
+		assert(tick(true, 1000) == 500000 && ichg() == 500000);
+		assert(state.psy_usb_type != POWER_SUPPLY_USB_TYPE_PD);
+	}
+	full_pd();
+	assert(!set(POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, 300000));
+	assert(tick(true, 1000) == 1500000 && ichg() == 300000);
+	pd_on = 0;
+	assert(tick(true, 100) == 500000 && ichg() == 300000);
+	full_pd();
+	regs[0x317] = 1 << 2;
+	assert(tick(true, 1000) == 1500000 && ichg() == 200000);
+	pd_on = 0;
+	assert(tick(true, 1000) == 500000 && ichg() == 200000);
+	setup_pd();
+	tick(true, 350);
+	write_err = 0x317;
+	assert(tick(true, 2000) == 500000 && ichg() == 500000);
+	assert(!state.contract_ua);
+	full_pd();
+	write_err = 0x313;
+	pd_on = 0;
+	assert(tick(true, 1000) == 1500000 && ichg() == 500000);
+	assert(delay_ms == 350);
+	write_err = 0;
+	assert(tick(true, 350) == 500000);
+	puts("PASS 33 PD fault cases, stricter ICHG, failed writes and recovery");
+}
+
 int main(void)
 {
+	check_pd();
 	check_input_adc();
 	check_battery_status();
 	check_types();

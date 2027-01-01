@@ -18,7 +18,7 @@ awk '
 awk '/^static int j10_battery_status\(/ { emit=1 }
      /^static int bs_psy_get_property\(/ { emit=0 }
      emit' "${driver%/*}/mtk-battery-manager.c" >> "$tmp/driver.inc"
-cc -I"$tmp" -std=gnu11 -O2 -Wall -Werror -fsanitize=undefined \
+"${CC:-cc}" -I"$tmp" -std=gnu11 -O2 -Wall -Werror -fsanitize=undefined \
     -fno-sanitize-recover=all cezanne/charge/test.c -o "$tmp/test"
 "$tmp/test"
 if [[ $# -gt 0 ]]; then
@@ -28,10 +28,14 @@ if [[ $# -gt 0 ]]; then
 	xm=$bus/xmusb350-charger@35
 	[[ " $(fdtget "$dt" / compatible) " == *" xiaomi,cezanne "* ]]
 	[[ $(fdtget "$dt" "$pmu/charger" compatible) == mediatek,mt6360-chg ]]
-	[[ $(fdtget -t i "$dt" "$pmu/charger" richtek,vinovp-microvolt) == 6500000 ]]
-	[[ $(fdtget "$dt" "$pmu/charger" io-channel-names) == "vbus ibus" ]]
-	adc=$(fdtget -t x "$dt" "$pmu/adc" phandle)
-	[[ $(fdtget -t x "$dt" "$pmu/charger" io-channels) == "$adc 1 $adc 5" ]]
+	if fdtget -p "$dt" "$pmu/charger" | grep -Fx 'xiaomi,j10-fixed-pd' >/dev/null; then
+		python3 -B cezanne/charge/pd/check_dt.py "$dt"
+	else
+		[[ $(fdtget -t i "$dt" "$pmu/charger" richtek,vinovp-microvolt) == 6500000 ]]
+		[[ $(fdtget "$dt" "$pmu/charger" io-channel-names) == "vbus ibus" ]]
+		adc=$(fdtget -t x "$dt" "$pmu/adc" phandle)
+		[[ $(fdtget -t x "$dt" "$pmu/charger" io-channels) == "$adc 1 $adc 5" ]]
+	fi
 	[[ $(fdtget "$dt" "$pmu/adc" compatible) == mediatek,mt6360-adc ]]
 	[[ $(fdtget -t s "$dt" /aliases i2c9) == "$bus" ]]
 	[[ $(fdtget -t x "$dt" "$bus" id) == 9 ]]

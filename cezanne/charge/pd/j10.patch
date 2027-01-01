@@ -1,0 +1,100 @@
+--- a/j10-tcpm.c
++++ b/j10-tcpm.c
+@@ -196 +196 @@
+-/* Cannon exposes the TCPCI bank as an independent I2C client.
++/* J10 exposes the TCPCI bank as an independent I2C client.
+@@ -204,0 +205,23 @@
++extern int j10_mt6360_pd_ready(void);
++
++static int j10_check_sink(struct device *dev)
++{
++	struct device_node *np = of_get_child_by_name(dev->of_node, "connector");
++	const char *role;
++	u32 pdo[2];
++	int ret = -EINVAL;
++
++	if (!np)
++		return -ENODEV;
++	if (of_device_is_available(np) && of_device_is_compatible(np, "usb-c-connector") &&
++	    !of_property_read_string(np, "power-role", &role) && !strcmp(role, "sink") &&
++	    !of_property_read_string(np, "data-role", &role) && !strcmp(role, "device") &&
++	    !of_property_present(np, "source-pdos") &&
++	    of_property_count_u32_elems(np, "sink-pdos") == 2 &&
++	    !of_property_read_u32_array(np, "sink-pdos", pdo, 2) &&
++	    pdo[0] == 0x04019096 && pdo[1] == 0x0002d096)
++		ret = j10_mt6360_pd_ready();
++	of_node_put(np);
++	return ret;
++}
++
+@@ -212 +235,2 @@
+-	if (!of_machine_is_compatible("xiaomi,cannon") || client->addr != 0x4e)
++	if (!of_machine_is_compatible("xiaomi,cezanne") || client->adapter->nr != 5 ||
++	    client->addr != 0x4e || !dev->of_node)
+@@ -213,0 +238,3 @@
++	ret = j10_check_sink(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "J10 sink or PMU not ready\n");
+@@ -225 +252,2 @@
+-	if (!np)
++	if (!of_device_is_available(np)) {
++		of_node_put(np);
+@@ -226,0 +255 @@
++	}
+@@ -259 +288 @@
+-	dev_info(dev, "Cannon TCPM sink registered, IRQ %d\n", mti->irq);
++	dev_info(dev, "J10 TCPM sink registered, IRQ %d\n", mti->irq);
+@@ -307 +336 @@
+-		.name = "cannon-tcpc",
++		.name = "j10-tcpm",
+--- a/j10-micharge.c
++++ b/j10-micharge.c
+@@ -2 +2 @@
+-/* Read-only MIUI USB supply for Cannon. Never programs the charger. */
++/* Read-only MIUI USB supply for Cezanne. Never programs the charger. */
+@@ -11 +11 @@
+-#define PD "tcpm-source-psy-2-004e"
++#define PD "tcpm-source-psy-5-004e"
+@@ -101 +101 @@
+-	if (type < 0)
++	if (type < 0 || type == POWER_SUPPLY_USB_TYPE_PD)
+@@ -106 +106,2 @@
+-		if (mv == 9000 && prop(pd, POWER_SUPPLY_PROP_CURRENT_NOW) > 0 &&
++		if (mv == 9000 && prop(pd, POWER_SUPPLY_PROP_CURRENT_NOW) > 500000 &&
++		    prop(chg, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD &&
+@@ -108 +109,7 @@
+-		    bus >= 8250000 && bus <= 9750000) {
++		    bus >= 8250000 && bus <= 9750000 &&
++		    prop(chg, POWER_SUPPLY_PROP_ONLINE) == 1 &&
++		    prop(pd, POWER_SUPPLY_PROP_ONLINE) == 1 &&
++		    prop(pd, POWER_SUPPLY_PROP_VOLTAGE_NOW) == 9000000 &&
++		    prop(pd, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD &&
++		    prop(pd, POWER_SUPPLY_PROP_CURRENT_NOW) > 500000 &&
++		    prop(chg, POWER_SUPPLY_PROP_USB_TYPE) == POWER_SUPPLY_USB_TYPE_PD) {
+@@ -114,0 +122,4 @@
++	if (on && prop(chg, POWER_SUPPLY_PROP_ONLINE) != 1) {
++		on = quick = 0;
++		type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	}
+@@ -131 +142 @@
+-		pr_info("cannon-mi: online=%d type=%s quick=%d mv=%d bus=%d event=%d\n",
++		pr_info("j10-mi: online=%d type=%s quick=%d mv=%d bus=%d event=%d\n",
+@@ -144 +155 @@
+-		mod_delayed_work(system_freezable_wq, &refresh, msecs_to_jiffies(250));
++		mod_delayed_work(system_freezable_wq, &refresh, 0);
+@@ -155 +166 @@
+-	if (!of_machine_is_compatible("xiaomi,cannon"))
++	if (!of_machine_is_compatible("xiaomi,cezanne"))
+@@ -157 +168 @@
+-	np = of_find_node_by_path("/i2c5@11d00000/subpmic@34/charger");
++	np = of_find_node_by_path("/i2c5@11F00000/subpmic@34/charger");
+@@ -160 +171,5 @@
+-	pdev = platform_device_register_simple("cannon-micharge", -1, NULL, 0);
++	if (!of_property_present(np, "xiaomi,j10-fixed-pd")) {
++		of_node_put(np);
++		return -ENODEV;
++	}
++	pdev = platform_device_register_simple("j10-micharge", -1, NULL, 0);
+@@ -198 +213 @@
+-MODULE_DESCRIPTION("Cannon MIUI USB charge reporting");
++MODULE_DESCRIPTION("Cezanne MIUI USB charge reporting");

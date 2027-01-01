@@ -32,6 +32,8 @@ parser.add_argument('--gps-memory', action='store_true',
                     help='Link the MT6885 GPS node to its existing reserved memory')
 parser.add_argument('--board-temp', action='store_true',
                     help='Expose the J10 board, connector and charger temperatures')
+parser.add_argument('--fixed-pd', action='store_true',
+                    help='Include the J10 MT6360 sink and fixed 9 V charging policy')
 parser.add_argument('--torch', action='store_true', help='Load the J10 MT6360 torch driver')
 parser.add_argument('--radio-core', action='store_true',
                     help='Stage wireless-regdb and load rfkill, cfg80211 and bluetooth')
@@ -265,10 +267,26 @@ put('/battery', 'io-channel-names', 'vsys')
 charger = pmu + '/charger'
 sp.check_call(['fdtput', '-c', dt, charger])
 put(charger, 'compatible', 'mediatek,mt6360-chg')
-cells(charger, 'richtek,vinovp-microvolt', 6500000)
+cells(charger, 'richtek,vinovp-microvolt', 11000000 if args.fixed_pd else 6500000)
 cells(charger, 'phandle', 0x303)
-cells(charger, 'io-channels', 0x302, 1, 0x302, 5)
-put(charger, 'io-channel-names', 'vbus', 'ibus')
+channels = [0x302, 1, 0x302, 5]
+channel_names = ['vbus', 'ibus']
+if args.fixed_pd:
+    channels.extend((0x302, 8))
+    channel_names.append('temp-jc')
+    cells(charger, 'xiaomi,j10-fixed-pd')
+    # The original overlay supplies compatible, address and status.
+    tcpc = '/i2c5@11F00000/usb_type_c@4e'
+    connector = tcpc + '/connector'
+    sp.check_call(['fdtput', '-c', dt, tcpc])
+    sp.check_call(['fdtput', '-c', dt, connector])
+    put(connector, 'compatible', 'usb-c-connector')
+    put(connector, 'power-role', 'sink')
+    put(connector, 'data-role', 'device')
+    cells(connector, 'sink-pdos', 0x04019096, 0x0002d096)
+    cells(connector, 'op-sink-microwatt', 2500000)
+cells(charger, 'io-channels', *channels)
+put(charger, 'io-channel-names', *channel_names)
 cells('/battery', 'charger', 0x303)
 cells('/battery', 'power-supplies', 0x303)
 # The 4.14 codec was a standalone platform device. In ACK its
@@ -373,8 +391,11 @@ for node, value in [('/infracfg_ao@10001000', 0x36), ('/clocks/clk26m', 0x35), (
     assert int(sp.check_output(['fdtget', '-t', 'x', merged, node, 'phandle']), 16) == value
 assert sp.check_output(['fdtget', '-t', 'x', merged, '/battery', 'charger']).strip() == b'303'
 assert sp.check_output(['fdtget', merged, charger, 'compatible']).strip() == b'mediatek,mt6360-chg'
-assert sp.check_output(['fdtget', '-t', 'x', merged, charger, 'io-channels']).split() == [b'302', b'1', b'302', b'5']
-assert sp.check_output(['fdtget', merged, charger, 'io-channel-names']).strip() == b'vbus ibus'
+assert list(map(int, sp.check_output(['fdtget', '-t', 'u', merged, charger, 'io-channels']).split())) == channels
+assert sp.check_output(['fdtget', merged, charger, 'io-channel-names'], text=True).split() == channel_names
+if args.fixed_pd:
+    from charge.pd import check_dt
+    check_dt.check(merged)
 assert sp.check_output(['fdtget', '-t', 'u', merged, '/battery', 'charge-full-design-microamp-hours']).strip() == b'4500000'
 for prop in ('pmic', 'memory-region', 'vcn13-supply', 'vcn18-supply', 'vcn33_1_bt-supply',
              'vcn33_1_wifi-supply', 'vcn33_2_wifi-supply'):
@@ -497,6 +518,15 @@ if args.sensor_hub:
     if b'SCP auto ready' not in (out / 'ko/j10-scp-owner.ko').read_bytes():
         raise ValueError('Expected the automatic J10 SCP owner')
     graphics = graphics.rstrip() + b'\n' + ('\n'.join(hub) + '\n').encode()
+if args.fixed_pd:
+    if b'xiaomi,j10-fixed-pd\0' not in (out / 'ko/mt6360_charger.ko').read_bytes():
+        raise ValueError('PD needs the matching MT6360 policy')
+    pd_order = ['j10-tcpm', 'j10-micharge']
+    drivers = graphics.decode().split()
+    for name in pd_order:
+        check_module(out / 'ko' / (name + '.ko'), {n.replace('-', '_') for n in drivers})
+        drivers.append(name)
+    graphics = ('\n'.join(drivers) + '\n').encode()
 modem = []
 if args.modem:
     modem = Path(__file__).with_name('modem.load').read_text().split()
@@ -555,6 +585,13 @@ for name in goodix:
 assert actual['lib/firmware/aw8697_rtp_1.bin'][1] == rtp
 assert actual['lib/firmware/aw8697_haptic.bin'][1] == aw8697_firmware
 order = actual['graphics.load'][1].decode().splitlines()
+if args.fixed_pd:
+    assert order.index('mt6360-adc') < order.index('mt6360_charger') < order.index('mt6359p-battery')
+    assert order.index('mt6359p-battery') < order.index('j10-tcpm') < order.index('j10-micharge')
+    for name in ['mt6360_charger', *pd_order]:
+        assert order.count(name) == 1
+        assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
+    assert not set(order).intersection({'j10-tcpc', 'cez-xmusb350', 'cannon_bc12', 'cannon_tcpc'})
 assert order.index('cezanne-disp-handoff') < order.index('cezanne-mm-clock')
 assert len(order) == len(set(order))
 if args.torch:

@@ -158,7 +158,12 @@ struct mt6360_chg_info {
 	bool j10;
 	int last_status;
 	bool suspended;
-	struct iio_channel *vbus, *ibus;
+	struct iio_channel *vbus, *ibus, *junction;
+	struct notifier_block pd_nb;
+	bool fixed_pd;
+	bool pd_external;
+	int pd_owned;
+	int contract_ua;
 	int user_limit_ua;
 	int applied_ua;
 	int candidate;
@@ -627,6 +632,96 @@ static int mt6360_j10_apply(struct mt6360_chg_info *mci, int target)
 	return ret;
 }
 
+/* J10 has one writer for both BC1.2 and fixed PD. TCPM owns negotiation.
+ * The adapter setpoint alone can precede PS_RDY or survive a detach.
+ */
+static bool j10_pd_ovp(struct mt6360_chg_info *mci)
+{
+	unsigned int ctrl;
+
+	return mci->fixed_pd && mci->vinovp == 11000000 && mci->junction &&
+		mci->vbus && mci->ibus &&
+		!regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL19, &ctrl) &&
+		(ctrl & MT6360_VINOVP_MASK) == (2 << MT6360_VINOVP_SHFT);
+}
+
+/* Return zero only for a plain Type-C source. An incomplete contract or
+ * a failed read must not fall through to the higher BC1.2 limit.
+ */
+static int j10_pd_contract(void)
+{
+	struct power_supply *pd = power_supply_get_by_name("tcpm-source-psy-5-004e");
+	union power_supply_propval val;
+	int ua = -ENODATA;
+
+	if (!pd)
+		return -ENODEV;
+	if (power_supply_get_property(pd, POWER_SUPPLY_PROP_USB_TYPE, &val))
+		goto out;
+	if (val.intval == POWER_SUPPLY_USB_TYPE_C) {
+		ua = 0;
+		goto out;
+	}
+	if (val.intval != POWER_SUPPLY_USB_TYPE_PD ||
+	    power_supply_get_property(pd, POWER_SUPPLY_PROP_ONLINE, &val) ||
+	    val.intval != 1 ||
+	    power_supply_get_property(pd, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) ||
+	    val.intval != 9000000 ||
+	    power_supply_get_property(pd, POWER_SUPPLY_PROP_CURRENT_NOW, &val) ||
+	    val.intval <= J10_USB_UA)
+		goto out;
+	ua = min(val.intval, J10_AC_UA);
+out:
+	power_supply_put(pd);
+	return ua;
+}
+
+/* The bootloader starts at 500 mA. Remember ownership only while the
+ * actual ICHG still matches the last write. Preserve lower external caps.
+ */
+static int j10_pd_ichg(struct mt6360_chg_info *mci, int target)
+{
+	union power_supply_propval val;
+	int ret;
+
+	if (!mci->fixed_pd || (!mci->pd_owned && target <= J10_USB_UA))
+		return 0;
+	ret = mt6360_charger_get_ichg(mci, &val);
+	if (ret)
+		return ret;
+	if (val.intval != (mci->pd_owned ? mci->pd_owned : J10_USB_UA)) {
+		mci->pd_owned = 0;
+		mci->pd_external = true;
+		return 0;
+	}
+	if (mci->pd_external)
+		return 0;
+	target = rounddown(target, 100000);
+	if (target == val.intval)
+		return 0;
+	val.intval = target;
+	ret = mt6360_charger_set_ichg(mci, &val);
+	if (ret)
+		return ret;
+	mci->pd_owned = target;
+	ret = mt6360_charger_get_ichg(mci, &val);
+	if (ret || val.intval != target)
+		return ret ?: -EIO;
+	if (target == J10_USB_UA)
+		mci->pd_owned = 0;
+	return 0;
+}
+
+static int j10_drop_limits(struct mt6360_chg_info *mci)
+{
+	int ret = mt6360_j10_apply(mci, J10_USB_UA);
+	int ichg = j10_pd_ichg(mci, J10_USB_UA);
+
+	mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	mci->contract_ua = 0;
+	return ret ?: ichg;
+}
+
 static int mt6360_charger_set_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       const union power_supply_propval *val)
@@ -647,8 +742,7 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		if (mci->j10) {
-			mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-			ret = mt6360_j10_apply(mci, J10_USB_UA);
+			ret = j10_drop_limits(mci);
 			if (ret && val->intval)
 				break;
 		}
@@ -660,6 +754,10 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 			break;
 		}
 		ret = mt6360_charger_set_ichg(mci, val);
+		if (!ret && mci->fixed_pd) {
+			mci->pd_owned = 0;
+			mci->pd_external = true;
+		}
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		if (mci->j10 && val->intval > J10_CV_UV) {
@@ -685,6 +783,13 @@ static int mt6360_charger_set_property(struct power_supply *psy,
 		 */
 		mci->user_limit_ua = min(val->intval, J10_AC_UA);
 		ret = mt6360_j10_apply(mci, mci->applied_ua);
+		if (mci->pd_owned && mci->user_limit_ua < mci->pd_owned) {
+			int lower = j10_pd_ichg(mci, mci->user_limit_ua <= J10_USB_UA ?
+						J10_USB_UA : mci->user_limit_ua);
+
+			if (!ret)
+				ret = lower;
+		}
 		/* Re-sample on a relaxed limit instead of waiting for the
 		 * next two-second poll. All detector checks still apply.
 		 */
@@ -818,7 +923,7 @@ static int mt6360_usb_type(struct mt6360_chg_info *mci)
 /* J10 routes APSD to XMUSB350. Read its existing unbound client passively.
  * Do not claim D+/D-, reconfigure the chip, or send a QC request.
  */
-static int mt6360_j10_xm_type(void)
+static int mt6360_j10_xm_type(bool *pd_allowed)
 {
 	struct device_node *np;
 	struct i2c_client *client;
@@ -843,6 +948,10 @@ static int mt6360_j10_xm_type(void)
 	put_device(&client->dev);
 out:
 	of_node_put(np);
+	/* Accept an error-free dedicated port or QC35_PD for a TCPM
+	 * contract. Reject host ports, QC negotiation and detector errors.
+	 */
+	*pd_allowed = status == 5 || status == 0x0c;
 	/* Only exact, error-free QC35_SDP/CDP/DCP are eligible. */
 	switch (status) {
 	case 3:
@@ -856,7 +965,7 @@ out:
 	}
 }
 
-static bool mt6360_j10_battery_ok(void)
+static bool mt6360_j10_battery_ok(bool pd)
 {
 	struct power_supply *bat = power_supply_get_by_name("battery");
 	union power_supply_propval val = {};
@@ -869,9 +978,78 @@ static bool mt6360_j10_battery_ok(void)
 		!power_supply_get_property(bat, POWER_SUPPLY_PROP_HEALTH, &val) &&
 		val.intval == POWER_SUPPLY_HEALTH_GOOD &&
 		!power_supply_get_property(bat, POWER_SUPPLY_PROP_TEMP, &val) &&
-		val.intval >= 150 && val.intval < 420;
+		val.intval >= 150 && val.intval < (pd ? 400 : 420);
+	if (ok && pd)
+		ok = !power_supply_get_property(bat, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val) &&
+			val.intval >= 3500000 && val.intval < 4200000;
 	power_supply_put(bat);
 	return ok;
+}
+
+static bool j10_pd_ok(struct mt6360_chg_info *mci, int ua)
+{
+	union power_supply_propval val;
+	bool online;
+	int uv, raw;
+	unsigned int stat;
+
+	if (!j10_pd_ovp(mci) || !mt6360_j10_battery_ok(true) ||
+	    mt6360_charger_get_cv(mci, &val) || val.intval > J10_CV_UV ||
+	    mt6360_charger_get_ichg(mci, &val) || val.intval > J10_ICHG_MAX_UA ||
+	    iio_read_channel_raw(mci->junction, &raw) < 0 ||
+	    raw < 0 || raw > 4095 || raw * 105 < 8000 || raw * 105 >= 14500 ||
+	    iio_read_channel_processed(mci->vbus, &uv) || uv < 8250000 || uv > 9750000 ||
+	    mt6360_j10_charge_enabled(mci) != 1 ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT1, &stat) ||
+	    (stat & (MT6360_MIVR_EVT_MASK | MT6360_CHG_TREG_MASK)) ||
+	    regmap_read(mci->regmap, MT6360_PMU_CHG_STAT, &stat) ||
+	    (stat & MT6360_CHG_STAT_MASK) != BIT(MT6360_CHG_STAT_SHFT))
+		return false;
+	/* TEMP_JC is raw * 1.05 - 80 degrees C. Sample both sources again
+	 * after the sleeping ADC reads.
+	 */
+	return j10_pd_contract() == ua &&
+		!mt6360_get_chrdet_ext_stat(mci, &online) && online;
+}
+
+/* Caller holds chgdet_lock. Never borrow a 5 V ramp or a previous PDO. */
+static int j10_pd_step(struct mt6360_chg_info *mci, int ua, int *type)
+{
+	union power_supply_propval val;
+	int limit, next, ret;
+
+	*type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	if (ua <= J10_USB_UA || mci->user_limit_ua <= J10_USB_UA ||
+	    time_before(jiffies, mci->cool_until))
+		return j10_drop_limits(mci);
+	if (!j10_pd_ok(mci, ua)) {
+		if (mci->applied_ua > J10_USB_UA)
+			mci->cool_until = jiffies + 30 * HZ;
+		return j10_drop_limits(mci);
+	}
+	*type = POWER_SUPPLY_USB_TYPE_PD;
+	if (mci->candidate != *type || mci->contract_ua != ua) {
+		ret = j10_drop_limits(mci);
+		if (ret)
+			return ret;
+		mci->contract_ua = ua;
+		mci->candidate = *type;
+		mci->raise_after = jiffies + msecs_to_jiffies(1200);
+		return 0;
+	}
+	limit = min(mci->user_limit_ua, ua);
+	next = min(mci->applied_ua, limit);
+	if (!time_before(jiffies, mci->raise_after)) {
+		next = min(next + 200000, limit);
+		mci->raise_after = jiffies + HZ;
+	}
+	ret = mt6360_j10_apply(mci, next);
+	if (ret)
+		return ret;
+	if (mt6360_charger_get_aicr(mci, &val) || val.intval != mci->applied_ua ||
+	    !j10_pd_ovp(mci) || j10_pd_contract() != ua)
+		return -EIO;
+	return j10_pd_ichg(mci, mci->applied_ua);
 }
 
 static bool mt6360_j10_input_ok(struct mt6360_chg_info *mci, int type)
@@ -881,7 +1059,7 @@ static bool mt6360_j10_input_ok(struct mt6360_chg_info *mci, int type)
 	bool online;
 	int uv;
 
-	if (!mci->vbus || !mt6360_j10_battery_ok() ||
+	if (!mci->vbus || !mt6360_j10_battery_ok(false) ||
 	    mt6360_charger_get_cv(mci, &val) || val.intval > J10_CV_UV ||
 	    mt6360_charger_get_ichg(mci, &val) || val.intval > J10_ICHG_MAX_UA)
 		return false;
@@ -948,7 +1126,8 @@ static void mt6360_detect(struct mt6360_chg_info *mci, bool poll)
 {
 	int type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	bool online, notify = false, retry = false;
-	int previous, ret, xm;
+	int previous, ret, xm, pd_ua = -ENODATA;
+	bool pd_allowed = false;
 	unsigned long delay = 0;
 
 	mutex_lock(&mci->chgdet_lock);
@@ -985,7 +1164,12 @@ static void mt6360_detect(struct mt6360_chg_info *mci, bool poll)
 	if (type != POWER_SUPPLY_USB_TYPE_UNKNOWN)
 		mt6360_set_dpdm(mci, false);
 	if (mci->j10) {
-		xm = poll ? mt6360_j10_xm_type() : POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		xm = poll ? mt6360_j10_xm_type(&pd_allowed) : POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		if (poll && mci->fixed_pd) {
+			pd_ua = j10_pd_contract();
+			if (type == POWER_SUPPLY_USB_TYPE_SDP || type == POWER_SUPPLY_USB_TYPE_CDP)
+				pd_allowed = false;
+		}
 		/* Either detector may veto a higher limit. */
 		if (xm == POWER_SUPPLY_USB_TYPE_SDP)
 			type = POWER_SUPPLY_USB_TYPE_SDP;
@@ -996,17 +1180,27 @@ static void mt6360_detect(struct mt6360_chg_info *mci, bool poll)
 apply:
 	if (mci->j10) {
 		previous = mci->applied_ua;
-		ret = mt6360_j10_apply(mci, mt6360_j10_target(mci,
-					poll ? type : POWER_SUPPLY_USB_TYPE_UNKNOWN));
+		if (mci->fixed_pd && (pd_ua || mci->contract_ua || mci->pd_owned)) {
+			if (pd_ua > 0 && pd_allowed)
+				ret = j10_pd_step(mci, pd_ua, &type);
+			else
+				ret = j10_drop_limits(mci);
+			if (!ret && type == POWER_SUPPLY_USB_TYPE_PD)
+				retry = false;
+		} else {
+			ret = mt6360_j10_apply(mci, mt6360_j10_target(mci,
+						poll ? type : POWER_SUPPLY_USB_TYPE_UNKNOWN));
+		}
 		if (ret) {
-			dev_warn_ratelimited(mci->dev, "AICR update failed: %d\n", ret);
-			mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-			ret = mt6360_j10_apply(mci, J10_USB_UA);
+			dev_warn_ratelimited(mci->dev, "limit update failed: %d\n", ret);
+			if (type == POWER_SUPPLY_USB_TYPE_PD)
+				type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			ret = j10_drop_limits(mci);
 			retry = true;
 		}
 		notify |= previous != mci->applied_ua;
 		if (mci->pwr_rdy || ret)
-			delay = poll ? 2 * HZ : msecs_to_jiffies(350);
+			delay = poll ? (mci->contract_ua ? HZ : 2 * HZ) : msecs_to_jiffies(350);
 	}
 
 	/* Charge termination and faults do not cause a VBUS or BC1.2
@@ -1147,8 +1341,7 @@ static int mt6360_charger_suspend(struct device *dev)
 
 	/* No temperature or cable polling until the bus is resumed. */
 	mutex_lock(&mci->chgdet_lock);
-	mci->candidate = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-	ret = mt6360_j10_apply(mci, J10_USB_UA);
+	ret = j10_drop_limits(mci);
 	if (!ret)
 		WRITE_ONCE(mci->suspended, true);
 	mutex_unlock(&mci->chgdet_lock);
@@ -1179,6 +1372,24 @@ static void mt6360_charger_shutdown(struct platform_device *pdev)
 {
 	if (mt6360_charger_suspend(&pdev->dev))
 		dev_warn(&pdev->dev, "Failed to restore safe AICR\n");
+}
+
+static int j10_pd_event(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct mt6360_chg_info *mci = container_of(nb, struct mt6360_chg_info, pd_nb);
+	struct power_supply *psy = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && !READ_ONCE(mci->suspended) &&
+	    !strcmp(psy->desc->name, "tcpm-source-psy-5-004e"))
+		mod_delayed_work(system_wq, &mci->chrdet_work, 0);
+	return NOTIFY_OK;
+}
+
+static void j10_pd_unregister(void *data)
+{
+	struct mt6360_chg_info *mci = data;
+
+	power_supply_unreg_notifier(&mci->pd_nb);
 }
 
 static int mt6360_charger_probe(struct platform_device *pdev)
@@ -1223,7 +1434,16 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 
 	mci->j10 = of_machine_is_compatible("xiaomi,cezanne");
 	if (mci->j10) {
-		mci->vinovp = min(mci->vinovp, 6500000U);
+		if (device_property_read_bool(mci->dev, "xiaomi,j10-fixed-pd") &&
+		    mci->vinovp == 11000000) {
+			mci->junction = devm_iio_channel_get(mci->dev, "temp-jc");
+			if (IS_ERR(mci->junction))
+				return dev_err_probe(mci->dev, PTR_ERR(mci->junction),
+						     "PD needs junction ADC\n");
+			mci->fixed_pd = true;
+		} else {
+			mci->vinovp = min(mci->vinovp, 6500000U);
+		}
 		mci->vbus = devm_iio_channel_get(mci->dev, "vbus");
 		if (IS_ERR(mci->vbus)) {
 			if (PTR_ERR(mci->vbus) == -EPROBE_DEFER)
@@ -1246,6 +1466,8 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
 	if (!mci->j10)
 		mci->psy_desc.num_properties -= 2;
+	if (mci->fixed_pd)
+		mci->psy_desc.usb_types |= BIT(POWER_SUPPLY_USB_TYPE_PD);
 	mci->psy_desc.name = dev_name(&pdev->dev);
 	charger_cfg.drv_data = mci;
 	charger_cfg.fwnode = dev_fwnode(&pdev->dev);
@@ -1271,10 +1493,41 @@ static int mt6360_charger_probe(struct platform_device *pdev)
 	if (IS_ERR(mci->otg_rdev))
 		return PTR_ERR(mci->otg_rdev);
 
+	if (mci->fixed_pd) {
+		mci->pd_nb.notifier_call = j10_pd_event;
+		ret = power_supply_reg_notifier(&mci->pd_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(mci->dev, j10_pd_unregister, mci);
+		if (ret)
+			return ret;
+	}
 	schedule_delayed_work(&mci->chrdet_work, 0);
 
 	return 0;
 }
+
+/* The J10 TCPCI driver checks the actual PMU before advertising its 9 V sink PDO. */
+int j10_mt6360_pd_ready(void);
+int j10_mt6360_pd_ready(void)
+{
+	struct power_supply *chg = power_supply_get_by_name("mt6360-chg.1.auto");
+	struct mt6360_chg_info *mci;
+	int ret = -ENODEV;
+
+	if (!chg)
+		return -EPROBE_DEFER;
+	if (chg->desc->get_property == mt6360_charger_get_property) {
+		mci = power_supply_get_drvdata(chg);
+		mutex_lock(&mci->chgdet_lock);
+		if (!mci->suspended && j10_pd_ovp(mci))
+			ret = 0;
+		mutex_unlock(&mci->chgdet_lock);
+	}
+	power_supply_put(chg);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(j10_mt6360_pd_ready);
 
 static const struct of_device_id __maybe_unused mt6360_charger_of_id[] = {
 	{ .compatible = "mediatek,mt6360-chg", },
