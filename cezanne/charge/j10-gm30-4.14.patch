@@ -1,0 +1,168 @@
+diff --git a/drivers/power/supply/mediatek/battery_cezanne/mtk_battery.c b/drivers/power/supply/mediatek/battery_cezanne/mtk_battery.c
+index 37f672020..7a5cde408 100644
+--- a/drivers/power/supply/mediatek/battery_cezanne/mtk_battery.c
++++ b/drivers/power/supply/mediatek/battery_cezanne/mtk_battery.c
+@@ -34,8 +34,6 @@
+  ****************************************************************************/
+ #include <linux/init.h>		/* For init/exit macros */
+ #include <linux/module.h>
+-
+-extern int cezanne_battery_get_cycles(unsigned int *cycles);	/* For MODULE_ marcros  */
+ #include <linux/wait.h>		/* For wait queue*/
+ #include <linux/sched.h>	/* For wait queue*/
+ #include <linux/kthread.h>	/* For Kthread_run */
+@@ -372,6 +370,17 @@ signed int battery_meter_get_tempV(void)
+ 	return val;
+ }
+ 
++/* Both BMS variants and battery expose the same GM30 algorithm count. */
++static int gm30_get_cycles(union power_supply_propval *val)
++{
++	int cycles = READ_ONCE(gm.bat_cycle);
++
++	if (cycles < 0)
++		return -ENODATA;
++	val->intval = cycles;
++	return 0;
++}
++
+ static int bms_get_property(struct power_supply *psy,
+ 		enum power_supply_property psp, union power_supply_propval *val)
+ {
+@@ -453,14 +462,8 @@ static int bms_get_property(struct power_supply *psy,
+ 			break;
+ 		}
+ 		break;
+-	case POWER_SUPPLY_PROP_CYCLE_COUNT: {
+-		unsigned int cycles;
+-		int ret = cezanne_battery_get_cycles(&cycles);
+-		if (ret)
+-			return ret;
+-		val->intval = cycles;
+-		break;
+-	}
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		return gm30_get_cycles(val);
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		if (gm.fixed_uisoc != 0xffff)
+ 			val->intval = gm.fixed_uisoc;
+@@ -633,14 +636,8 @@ static int bms_get_property_maxim(struct power_supply *psy,
+ 			break;
+ 		}
+ 		break;
+-	case POWER_SUPPLY_PROP_CYCLE_COUNT: {
+-		unsigned int cycles;
+-		int ret = cezanne_battery_get_cycles(&cycles);
+-		if (ret)
+-			return ret;
+-		val->intval = cycles;
+-		break;
+-	}
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		return gm30_get_cycles(val);
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		if (gm.fixed_uisoc != 0xffff)
+ 			val->intval = gm.fixed_uisoc;
+@@ -837,14 +834,8 @@ static int battery_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = data->BAT_TECHNOLOGY;
+ 		break;
+-	case POWER_SUPPLY_PROP_CYCLE_COUNT: {
+-		unsigned int cycles;
+-		int ret = cezanne_battery_get_cycles(&cycles);
+-		if (ret)
+-			return ret;
+-		val->intval = cycles;
+-		break;
+-	}
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		return gm30_get_cycles(val);
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		if (gm.fixed_uisoc != 0xffff)
+ 			val->intval = gm.fixed_uisoc;
+@@ -4838,6 +4829,8 @@ static int __init battery_init(void)
+ 
+ 	int ret;
+ 
++	/* Zero is a valid count once fuelgauged publishes its first sample. */
++	WRITE_ONCE(gm.bat_cycle, -ENODATA);
+ 	gm.daemo_nl_sk = netlink_kernel_create(&init_net, NETLINK_FGD, &cfg);
+ 	bm_err("netlink_kernel_create protol= %d\n", NETLINK_FGD);
+ 
+diff --git a/drivers/power/supply/mediatek/battery_cezanne/mtk_battery_core.c b/drivers/power/supply/mediatek/battery_cezanne/mtk_battery_core.c
+index 547f2630c..6df2efc3e 100644
+--- a/drivers/power/supply/mediatek/battery_cezanne/mtk_battery_core.c
++++ b/drivers/power/supply/mediatek/battery_cezanne/mtk_battery_core.c
+@@ -2712,48 +2712,6 @@ void fg_cmd_check(struct fgd_nl_msg_t *msg)
+ 	}
+ }
+ 
+-static int sync_cycle_count(void)
+-{
+-	struct power_supply *max_verify_psy;
+-	union power_supply_propval prop = {0, };
+-	int cycle_count;
+-
+-	cycle_count = gm.bat_cycle;
+-
+-	max_verify_psy = power_supply_get_by_name("batt_verify");
+-	if (!max_verify_psy) {
+-		pr_err("Could not find batt_verify_psy\n");
+-		gm.cycle_count = INT_MIN;
+-		return -ENODEV;
+-	}
+-
+-	if (gm.cycle_count == INT_MIN)
+-		gm.cycle_count = cycle_count;
+-
+-	if (gm.maxim_cycle_count == INT_MIN) {
+-		power_supply_get_property(max_verify_psy,
+-			POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
+-		gm.maxim_cycle_count = prop.intval;
+-	}
+-
+-	pr_info("gm.cycle_count[%d] cycle_count[%d]\n",
+-			gm.cycle_count, cycle_count);
+-
+-	if (gm.cycle_count < cycle_count) {
+-		prop.intval = 1;
+-		power_supply_set_property(max_verify_psy,
+-			POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
+-		power_supply_get_property(max_verify_psy,
+-			POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT, &prop);
+-		gm.maxim_cycle_count = (u16)prop.intval;
+-		pr_info("cycle_count[%d], last cycle_count[%d], maxim dc_value[%d]\n",
+-				cycle_count, gm.cycle_count, gm.maxim_cycle_count);
+-		gm.cycle_count++;
+-	}
+-
+-	return 0;
+-}
+-
+ void fg_daemon_comm_INT_data(char *rcv, char *ret)
+ {
+ 	struct fgd_cmd_param_t_7 *prcv;
+@@ -2942,11 +2900,9 @@ void fg_daemon_comm_INT_data(char *rcv, char *ret)
+ 		}
+ 		break;
+ 	case FG_SET_BAT_CYCLES:
+-		{
+-			gm.bat_cycle = prcv->input;
+-			if (suppld_maxim)
+-				sync_cycle_count();
+-		}
++		/* Publishing a gauge update must not decrement the pack counter. */
++		if (prcv->input >= 0)
++			WRITE_ONCE(gm.bat_cycle, prcv->input);
+ 		break;
+ 	case FG_SET_NCAR:
+ 		{
+@@ -4410,8 +4366,6 @@ void mtk_battery_init(struct platform_device *dev)
+ 	gm.sw_iavg_gap = 3000;
+ 
+ 	gm.fixed_bat_tmp = 0xffff;
+-	gm.cycle_count = INT_MIN;
+-	gm.maxim_cycle_count = INT_MIN;
+ 
+ 	mutex_init(&gm.fg_mutex);
+ 	mutex_init(&gm.sw_low_battery_mutex);

@@ -236,3 +236,34 @@ check verifies the kernel gauge references and RTC ordering, and scans
 the modules for the legacy reader even when linked into another module.
 It rejected the 086a battery module and accepted the 086d and 087 images.
 It cannot validate lifetime cycles or predict vendor UI behavior.
+
+## Cezanne 4.14 GM30 reporting
+
+The Cannon 4.14 reference at bd75cef17de4 passes FG_SET_BAT_CYCLES to
+gm.bat_cycle. Both power supplies report that value directly. The separate
+FG_SET_NCAR command carries partial discharge, in 0.1 mAh. A genuine GM30
+count of zero or 512 must still pass through.
+
+The optional j10-gm30-4.14.patch targets the Cezanne reference at
+40deaee23c02329842d7540dca83886ea1ef40a7. It returns ENODATA until the
+first nonnegative GM30 report, including on the Maxim BMS variant. It
+removes the automatic chip decrement on a GM30 update. The independent
+Maxim diagnostic, the vendor property and NV files are left alone.
+
+Run the host checks from the modules root. Use a disposable, clean copy
+of the 4.14 source for the object build. Keep the stock reference intact.
+
+```sh
+CC=gcc python3 -B cezanne/charge/test-gm30-4.14.py ../stock
+CC=clang python3 -B cezanne/charge/test-gm30-4.14.py ../stock
+patch_path="$PWD/cezanne/charge/j10-gm30-4.14.patch"
+cd "$J10_414_COPY"
+git apply --check --whitespace=error-all "$patch_path"
+git apply --whitespace=error-all "$patch_path"
+d=drivers/power/supply/mediatek/battery_cezanne
+bash build.sh "$d/mtk_battery.o" "$d/mtk_battery_core.o"
+```
+
+Both objects compiled with the J10 user defconfig. No image was flashed.
+The installed 4.14 kernel identifies as 8adaba0b0ad8, a different revision.
+This patch is separate from the ACK build.
