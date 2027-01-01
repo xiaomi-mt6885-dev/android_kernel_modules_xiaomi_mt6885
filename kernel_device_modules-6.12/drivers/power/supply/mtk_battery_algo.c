@@ -1,3 +1,4 @@
+#include <linux/math64.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 // SPDX-License-Identifier: GPL-2.0
@@ -889,6 +890,14 @@ void fgr_update_uisoc_threshold(struct mtk_battery *gm)
 	if (algo->ht_gap < CAR_MIN_GAP)
 		algo->ht_gap = CAR_MIN_GAP;
 
+	/* At 0% the low threshold is the same half-percent as the high one.
+	 * Avoid dividing by ui_soc before the low-battery override below.
+	 */
+	if (!algo->ui_soc && of_machine_is_compatible("xiaomi,cezanne")) {
+		algo->lt_gap = algo->ht_gap;
+		return;
+	}
+
 	/* calculate ui lt_gap */
 	D_Remain = algo->soc * algo->quse_tb1 / 10000;
 	algo->lt_gap =
@@ -1175,6 +1184,8 @@ void fgr_update_c_dod(struct mtk_battery *gm)
 
 	algo->car = gauge_get_int_property(gm, GAUGE_PROP_COULOMB);
 	fgr_update_quse(gm, 1);
+	if (algo->quse_tb1 <= 0 && of_machine_is_compatible("xiaomi,cezanne"))
+		return;
 	Set_fg_c_d0_by_ocv(gm, algo->fg_c_d0_ocv);
 	algo->fg_c_dod = algo->fg_c_d0_dod - algo->car * 10000 / algo->quse_tb1;
 	algo->fg_c_soc = 10000 - algo->fg_c_dod;
@@ -1499,6 +1510,31 @@ void fgr_bat_int1_handler(struct mtk_battery *gm)
 		__func__, algo->soc);
 }
 
+/*
+ * J10 counts CAR and Quse in 0.1 mAh, UI SOC in hundredths of a percent.
+ * The high and low interrupt gaps control when to sample, not the scale:
+ * one low interrupt can be just 0.5%. Subtract rounded endpoints at the
+ * same Quse so splitting a transfer across IRQs does not discard fractions.
+ */
+static s64 j10_car_to_uisoc(int car, int quse)
+{
+	return div_s64((s64)car * 10000 + (car < 0 ? -quse / 2 : quse / 2), quse);
+}
+
+static int j10_uisoc_step(struct mtk_battery_algo *algo, int car, bool rising)
+{
+	int quse = algo->quse_tb1;
+	s64 delta;
+
+	if (quse <= 0)
+		return 0;
+	delta = j10_car_to_uisoc(car, quse) -
+		j10_car_to_uisoc(algo->prev_car_bat0, quse);
+
+	/* Ignore stale opposite-direction IRQs and keep the 1% step limit. */
+	return clamp_t(s64, rising ? delta : -delta, 0, 100);
+}
+
 void fgr_bat_int2_h_handler(struct mtk_battery *gm)
 {
 	int ui_gap_ht = 0;
@@ -1513,7 +1549,11 @@ void fgr_bat_int2_h_handler(struct mtk_battery *gm)
 	delta_car_bat0 = abs(algo->prev_car_bat0 - _car);
 
 	fgr_update_uisoc_threshold(gm);
-	ui_gap_ht = delta_car_bat0 * UNIT_TRANS_100 / algo->ht_gap;
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    algo->ui_soc > 100 && !algo->low_tracking_enable)
+		ui_gap_ht = j10_uisoc_step(algo, _car, true);
+	else
+		ui_gap_ht = delta_car_bat0 * UNIT_TRANS_100 / algo->ht_gap;
 
 	bm_debug(gm, "[%s][IN]ui_soc %d, ht_gap:[%d %d], _car[%d %d %d]\n",
 		__func__,
@@ -1560,7 +1600,10 @@ void fgr_bat_int2_l_handler(struct mtk_battery *gm)
 	delta_car_bat0 = abs(algo->prev_car_bat0 - _car);
 	fgr_update_uisoc_threshold(gm);
 
-	if (algo->ui_soc > algo->soc && algo->soc >= 100) {
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    algo->ui_soc > 100 && !algo->low_tracking_enable) {
+		ui_gap_lt = j10_uisoc_step(algo, _car, false);
+	} else if (algo->ui_soc > algo->soc && algo->soc >= 100) {
 		ui_gap_lt = delta_car_bat0 * UNIT_TRANS_100 / algo->lt_gap;
 		ui_gap_lt = ui_gap_lt * algo->ui_soc / algo->soc;
 	} else
@@ -1587,6 +1630,8 @@ void fgr_bat_int2_l_handler(struct mtk_battery *gm)
 
 	if (is_charger_exist == true) {
 		algo->ui_soc = algo->ui_soc - ui_gap_lt;
+		if (algo->ui_soc < 0 && of_machine_is_compatible("xiaomi,cezanne"))
+			algo->ui_soc = 0;
 	} else {
 		if (algo->ui_soc <= 100) {
 			if (algo->ui_soc == 0)

@@ -93,3 +93,21 @@ showed Android battery status 2, 4, 2 and SystemUI mCharging true, false,
 true. VBUS remained present and both current limits stayed at 500 mA.
 These checks exercise status reporting only. They do not establish a
 positive net charge, dedicated-port performance or high voltage charging.
+
+## J10 coulomb counting
+
+Run `CC=gcc bash cezanne/charge/test-soc.sh` and repeat with Clang. The
+test extracts the production interrupt handlers and steps the accumulator
+in both directions across 1001 effective capacities. It also exercises
+stale interrupts, the one percent step cap and low battery tracking.
+
+The interrupt thresholds select sampling times. A low interrupt can
+represent only half a percent of effective capacity. Scale both directions
+by Quse in 0.1 mAh and take the difference of rounded endpoints at the
+same Quse. For 4396.5 mAh the old 21.9 mAh discharge and recharge replay
+gave 11.00%, 10.00%, 10.49%. The J10 path gives 11.00%, 10.50%, 11.00%.
+
+On 083, reducing the PC input ceiling from 500 mA to 100 mA produced
+two hardware interrupts at CAR -219 and -439. Android held 27% through
+the first and showed 26% after the second. The input ceiling returned
+to 500 mA. Charging direction symmetry was tested in the replay only.
