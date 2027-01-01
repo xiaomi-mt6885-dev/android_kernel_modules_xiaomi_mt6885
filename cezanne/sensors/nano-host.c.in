@@ -116,6 +116,7 @@ static enum { OK, ABSENT, INFO_ERR, CUST_ERR, PARTIAL, REG_ERR, CREATE_ERR,
 	      NO_ACK, BAD_SEQ, BAD_CRC, NACK, BUSY, REJECT, BAD_DATA, SYNC_ERR,
 	      DIRECT, DIRECT_NEG, BAD_REASON, DOUBLE_ACK, BAD_LEN } mode;
 static u8 last[128];
+static bool missing[SENSOR_TYPE_SENSOR_MAX];
 static int report(struct hf_manager *m, struct hf_manager_event *event)
 {
 	if (backlog) {
@@ -195,7 +196,8 @@ int mtk_nanohub_ipi_sync(unsigned char *packet, unsigned int len)
 		assert(queried < 9 && req->req.sensorType == physical[queried].type - 1);
 		assert(req->set_cust_req.getInfo.action == CUST_ACTION_GET_SENSOR_INFO);
 		queried++;
-		if (mode == ABSENT || (mode == PARTIAL && req->req.sensorType != ID_LIGHT))
+		if (mode == ABSENT || missing[req->req.sensorType + ID_OFFSET] ||
+		    (mode == PARTIAL && req->req.sensorType != ID_LIGHT))
 			return -EREMOTEIO;
 		if (mode == INFO_ERR)
 			return -ETIMEDOUT;
@@ -279,6 +281,7 @@ static void init(void)
 {
 	assert(!nano.pdev && !booted && !registered);
 	memset(fifo,0,sizeof(fifo));
+	memset(missing, 0, sizeof(missing));
 	mode = OK;
 	now = 19000000000ULL;
 	ticks = 39000000;
@@ -319,7 +322,7 @@ static void verify_stream(void)
 	struct data_unit_t unit = {};
 	init();
 	assert(!j10_nanohub_start(&dev,&owner));
-	assert(queried == 9 && registered && syncs == 1 && nano.hf.support_size == 9);
+	assert(queried == 9 && registered && syncs == 1 && nano.hf.support_size == 43);
 	assert(nano.info[0].gain == 1000 && strlen(nano.info[0].name) == 15);
 	assert(!strcmp(nano.info[1].vendor,"libmag") && !strcmp(nano.info[8].vendor,"xiaomi"));
 	assert(j10_nanohub_start(&other,&owner) == -EBUSY);
@@ -369,6 +372,91 @@ static void verify_stream(void)
 	assert(error == -EIO && faults == 1);
 	j10_nanohub_stop(&dev);
 }
+static void verify_virtual_channels(void)
+{
+	/* J10 stock HF handles, grouped by the rate sent for a 20 ms request. */
+	static const u8 required[] = { 1, 2, 4, 5, 8, 81 };
+	static const u8 continuous[] = { 3, 9, 10, 11, 15, 20, 57, 70, 75, 76,
+		77, 78, 79, 80, 82, 83, 84, 85, 86 };
+	static const u8 onchange[] = { 18, 19, 22, 25, 27, 65, 66 };
+	static const u8 oneshot[] = { 17, 23, 24, 29, 30, 56, 60, 64 };
+	struct hf_device *hf = &nano.hf;
+	const struct sensor_info *info[SENSOR_TYPE_SENSOR_MAX] = {};
+	s32 config[8] = {};
+
+	/* Optional hardware must not compensate for any missing J10 sensor. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(required); i++) {
+		init();
+		missing[required[i]] = true;
+		assert(!j10_nanohub_start(&dev, &owner));
+		assert(queried == 9 && hf->support_size == 8 && !present(required[i]));
+		assert(!present(SENSOR_TYPE_GRAVITY) && !present(SENSOR_TYPE_DBTAP));
+		j10_nanohub_stop(&dev);
+	}
+
+	init();
+	missing[SENSOR_TYPE_PRESSURE] = missing[SENSOR_TYPE_SAR] = missing[SENSOR_TYPE_OIS] = true;
+	assert(!j10_nanohub_start(&dev, &owner));
+	assert(queried == 9 && hf->support_size == 40);
+	for (unsigned int i = 0; i < hf->support_size; i++) {
+		const struct sensor_info *s = &hf->support_list[i];
+		assert(present(s->sensor_type) && !info[s->sensor_type]);
+		assert(s->name[0] && s->vendor[0] && s->gain);
+		info[s->sensor_type] = s;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(required); i++)
+		assert(info[required[i]]);
+	for (unsigned int i = ARRAY_SIZE(required); i < hf->support_size; i++) {
+		int type = hf->support_list[i].sensor_type;
+		u32 expected;
+		if (memchr(onchange, type, sizeof(onchange)))
+			expected = SENSOR_RATE_ONCHANGE;
+		else if (memchr(oneshot, type, sizeof(oneshot)))
+			expected = SENSOR_RATE_ONESHOT;
+		else {
+			assert(memchr(continuous, type, sizeof(continuous)));
+			expected = 51200;
+		}
+		assert(hf->config_cali(hf, type, config) == -EOPNOTSUPP);
+		assert(hf->calibration(hf, type) == -EOPNOTSUPP);
+		assert(hf->selftest(hf, type) == -EOPNOTSUPP);
+		assert(hf->rawdata(hf, type, 1) == -EOPNOTSUPP);
+		assert(!hf->batch(hf, type, 20000000, 0) && !hf->enable(hf, type, 1));
+		assert(last[26] == type && last[27] == CONFIG_CMD_ENABLE);
+		assert(get_unaligned_le32(last + 22) == expected);
+		assert(!hf->flush(hf, type) && last[27] == CONFIG_CMD_FLUSH);
+		assert(!hf->enable(hf, type, 0) && last[27] == CONFIG_CMD_DISABLE);
+	}
+	assert(requests == 34 * 3 && !faults);
+	assert(info[9]->gain == 1000 && !strcmp(info[9]->name, "gravity"));
+	assert(info[11]->gain == 1000000 && !strcmp(info[11]->name, "rotvec"));
+	assert(info[25]->gain == 1 && !strcmp(info[25]->vendor, "xiaomi"));
+
+	/* Poison unused words so copying a full physical vector fails the test. */
+	struct data_unit_t unit = { .sensor_type = ID_ROTATION_VECTOR, .time_stamp = 123,
+		.data = { -1, 2, 3, -4, 5, 6 } };
+	struct hf_manager_event ev;
+	unit.orientation_t.status = 3;
+	assert(!decode(&unit, &ev, 17));
+	assert(ev.sensor_type == 11 && ev.timestamp == 140 && ev.accurancy == 3);
+	assert(ev.word[0] == -1 && ev.word[1] == 2 && ev.word[2] == 3 &&
+	       ev.word[3] == -4 && !ev.word[4]);
+	unit.sensor_type = ID_GRAVITY;
+	unit.accelerometer_t.status = 2;
+	assert(!decode(&unit, &ev, 0) && ev.sensor_type == 9 && ev.accurancy == 2);
+	assert(ev.word[0] == -1 && ev.word[1] == 2 && ev.word[2] == 3 && !ev.word[3]);
+	unit.sensor_type = ID_STEP_COUNTER;
+	unit.step_counter_t.accumulated_step_count = 123456;
+	assert(!decode(&unit, &ev, 0) && ev.sensor_type == 19 && !ev.accurancy);
+	assert(ev.word[0] == 123456 && !ev.word[1]);
+	unit.sensor_type = ID_PICK_UP_GESTURE;
+	unit.smd_t.state = 1;
+	assert(!decode(&unit, &ev, 0) && ev.sensor_type == 25 && ev.word[0] == 1 && !ev.word[1]);
+	unit.sensor_type = ID_DBTAP;
+	assert(!decode(&unit, &ev, 0) && ev.sensor_type == 86 && ev.word[5] == 6);
+	j10_nanohub_stop(&dev);
+	puts("J10 physical prerequisites, 34 virtual channels, rates, controls and FIFO layouts passed");
+}
 static void verify_controls(void)
 {
 	struct hf_device *hf = &nano.hf;
@@ -411,6 +499,7 @@ int main(void)
 	verify_filter();
 	verify_stream();
 	verify_controls();
+	verify_virtual_channels();
 	init();
 	assert(j10_nanohub_sleep(&dev,true) == -ENODEV);
 	assert(!j10_nanohub_start(&dev,&owner));

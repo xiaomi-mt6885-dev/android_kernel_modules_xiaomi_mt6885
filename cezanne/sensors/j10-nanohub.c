@@ -49,6 +49,53 @@ static const struct {
 	{ SENSOR_TYPE_LUX_B, 1, 6 },
 };
 
+/* MT6885 firmware algorithms are fixed by the J10 SCP image. They have
+ * no GET_SENSOR_INFO response and no independent factory calibration.
+ * Use the names visible through the stock 16-byte HF fields.
+ */
+static const struct {
+	u8 type;
+	u32 gain;
+	u32 rate;
+	const char *name;
+	const char *vendor;
+} algorithms[] = {
+	{ SENSOR_TYPE_ORIENTATION, 1000, 0, "orientation", "mtk" },
+	{ SENSOR_TYPE_ROTATION_VECTOR, 1000000, 0, "rotvec", "mtk" },
+	{ SENSOR_TYPE_GAME_ROTATION_VECTOR, 1000000, 0, "grotvec", "mtk" },
+	{ SENSOR_TYPE_GEOMAGNETIC_ROTATION_VECTOR, 1000000, 0, "gmrotvec", "mtk" },
+	{ SENSOR_TYPE_LINEAR_ACCELERATION, 1000, 0, "linearacc", "mtk" },
+	{ SENSOR_TYPE_GRAVITY, 1000, 0, "gravity", "mtk" },
+	{ SENSOR_TYPE_SIGNIFICANT_MOTION, 1, SENSOR_RATE_ONESHOT, "significant", "mtk" },
+	{ SENSOR_TYPE_STEP_COUNTER, 1, SENSOR_RATE_ONCHANGE, "stepcounter", "mtk" },
+	{ SENSOR_TYPE_STEP_DETECTOR, 1, SENSOR_RATE_ONCHANGE, "stepdetector", "mtk" },
+	{ SENSOR_TYPE_TILT_DETECTOR, 1, SENSOR_RATE_ONCHANGE, "tiltdetector", "mtk" },
+	{ SENSOR_TYPE_IN_POCKET, 1, SENSOR_RATE_ONESHOT, "inpocket", "mtk" },
+	{ SENSOR_TYPE_ACTIVITY, 1, 0, "activity", "mtk" },
+	{ SENSOR_TYPE_GLANCE_GESTURE, 1, SENSOR_RATE_ONESHOT, "glance", "mtk" },
+	{ SENSOR_TYPE_PICK_UP_GESTURE, 1, SENSOR_RATE_ONCHANGE, "pickup", "xiaomi" },
+	{ SENSOR_TYPE_WAKE_GESTURE, 1, SENSOR_RATE_ONESHOT, "wake", "mtk" },
+	{ SENSOR_TYPE_ANSWER_CALL, 1, SENSOR_RATE_ONESHOT, "answercall", "mtk" },
+	{ SENSOR_TYPE_STATIONARY_DETECT, 1, SENSOR_RATE_ONESHOT, "stationary", "mtk" },
+	{ SENSOR_TYPE_MOTION_DETECT, 1, SENSOR_RATE_ONESHOT, "motion", "mtk" },
+	{ SENSOR_TYPE_DEVICE_ORIENTATION, 1, SENSOR_RATE_ONCHANGE, "devori", "mtk" },
+	{ SENSOR_TYPE_GEOFENCE, 1, SENSOR_RATE_ONCHANGE, "geofence", "mtk" },
+	{ SENSOR_TYPE_FLOOR_COUNTER, 1, SENSOR_RATE_ONCHANGE, "floor", "mtk" },
+	{ SENSOR_TYPE_FLAT, 1, SENSOR_RATE_ONESHOT, "flat", "mtk" },
+	{ SENSOR_TYPE_RGBW, 1, 0, "rgbw", "mtk" },
+	{ SENSOR_TYPE_PS_FACTORY_STRM, 1, 0, "prox_factory_st", "xiaomi" },
+	{ SENSOR_TYPE_ALS_FACTORY_STRM, 1, 0, "als_factory_str", "xiaomi" },
+	{ SENSOR_TYPE_ELEVATOR_DETECT, 1, 0, "elevator_detect", "xiaomi" },
+	{ SENSOR_TYPE_FOD, 1, 0, "fod", "xiaomi" },
+	{ SENSOR_TYPE_AOD, 1, 0, "aod", "xiaomi" },
+	{ SENSOR_TYPE_NONUI, 1, 0, "nonui", "xiaomi" },
+	{ SENSOR_TYPE_FREE_FALL, 1, 0, "free_fall", "xiaomi" },
+	{ SENSOR_TYPE_LIGHT_SMD, 1, 0, "light_smd", "xiaomi" },
+	{ SENSOR_TYPE_SAR_ALGO, 1, 0, "sar_algo", "xiaomi" },
+	{ SENSOR_TYPE_SAR_ALGO_1, 1, 0, "sar_algo_1", "xiaomi" },
+	{ SENSOR_TYPE_DBTAP, 1, 0, "dbtap", "xiaomi" },
+};
+
 struct j10_sample {
 	u64 ap_ns, hub_ns, counter, ap_counter;
 	u32 wp;
@@ -64,7 +111,7 @@ struct j10_channel {
 	u64 latency;
 	u32 rate;
 	u8 cali_words;
-	bool enabled;
+	bool enabled, registered;
 	s64 last_ns;
 };
 
@@ -81,7 +128,7 @@ static struct {
 	void (*fault)(void *priv, int error);
 	void *priv;
 	struct hf_device hf;
-	struct sensor_info info[ARRAY_SIZE(physical)];
+	struct sensor_info info[ARRAY_SIZE(physical) + ARRAY_SIZE(algorithms)];
 	struct j10_channel sensor[SENSOR_TYPE_SENSOR_MAX];
 	struct work_struct work;
 	struct delayed_work sync;
@@ -114,6 +161,33 @@ static int sensor_request(union SCP_SENSOR_HUB_DATA *req)
 	return ret;
 }
 
+static void register_algorithms(void)
+{
+	static const u8 required[] = {
+		SENSOR_TYPE_ACCELEROMETER, SENSOR_TYPE_MAGNETIC_FIELD,
+		SENSOR_TYPE_GYROSCOPE, SENSOR_TYPE_LIGHT,
+		SENSOR_TYPE_PROXIMITY, SENSOR_TYPE_LUX_B,
+	};
+	unsigned int i;
+
+	/* Keep partial discovery usable without assuming a full J10 hub. */
+	for (i = 0; i < ARRAY_SIZE(required); i++)
+		if (!nano.sensor[required[i]].registered)
+			return;
+
+	for (i = 0; i < ARRAY_SIZE(algorithms); i++) {
+		struct sensor_info *dst = &nano.info[nano.hf.support_size++];
+		u8 type = algorithms[i].type;
+
+		dst->sensor_type = type;
+		dst->gain = algorithms[i].gain;
+		strscpy(dst->name, algorithms[i].name, sizeof(dst->name));
+		strscpy(dst->vendor, algorithms[i].vendor, sizeof(dst->vendor));
+		nano.sensor[type].rate = algorithms[i].rate;
+		nano.sensor[type].registered = true;
+	}
+}
+
 static int discover(void)
 {
 	unsigned int i;
@@ -144,11 +218,13 @@ static int discover(void)
 		else
 			strscpy(dst->vendor, type == SENSOR_TYPE_LUX_B ? "xiaomi" : "mtk",
 				sizeof(dst->vendor));
+		nano.sensor[type].registered = true;
 		nano.sensor[type].cali_words = physical[i].cali_words;
 		if (type == SENSOR_TYPE_PROXIMITY)
 			nano.sensor[type].rate = SENSOR_RATE_ONCHANGE;
 		nano.hf.support_size++;
 	}
+	register_algorithms();
 	return nano.hf.support_size ? 0 : -ENODEV;
 }
 
@@ -317,7 +393,7 @@ static int send_cmd(int type, u8 op, const struct j10_channel *cfg, const s32 *d
 
 static bool present(int type)
 {
-	return type > 0 && type < SENSOR_TYPE_SENSOR_MAX && nano.sensor[type].cali_words;
+	return type > 0 && type < SENSOR_TYPE_SENSOR_MAX && nano.sensor[type].registered;
 }
 
 static int enable(struct hf_device *hf, int type, int on)
@@ -349,7 +425,7 @@ static int batch(struct hf_device *hf, int type, s64 delay, s64 latency)
 	cfg = &nano.sensor[type];
 	old_rate = cfg->rate;
 	old_latency = cfg->latency;
-	if (delay && cfg->rate != SENSOR_RATE_ONCHANGE) {
+	if (delay && cfg->rate != SENSOR_RATE_ONCHANGE && cfg->rate != SENSOR_RATE_ONESHOT) {
 		rate = div64_u64(1024000000000ULL, delay);
 		if (!rate || rate >= SENSOR_RATE_ONCHANGE)
 			return -ERANGE;
@@ -377,6 +453,8 @@ static int calibrate(struct hf_device *hf, int type)
 {
 	if (!present(type))
 		return -ENODEV;
+	if (!nano.sensor[type].cali_words)
+		return -EOPNOTSUPP;
 	return send_cmd(type, CONFIG_CMD_CALIBRATE, &nano.sensor[type], NULL, 0);
 }
 
@@ -384,6 +462,8 @@ static int selftest(struct hf_device *hf, int type)
 {
 	if (!present(type))
 		return -ENODEV;
+	if (!nano.sensor[type].cali_words)
+		return -EOPNOTSUPP;
 	return send_cmd(type, CONFIG_CMD_SELF_TEST, &nano.sensor[type], NULL, 0);
 }
 
@@ -393,6 +473,8 @@ static int configure(struct hf_device *hf, int type, s32 *data)
 
 	if (!present(type) || !data)
 		return -EINVAL;
+	if (!nano.sensor[type].cali_words)
+		return -EOPNOTSUPP;
 	words = nano.sensor[type].cali_words;
 	if (type == SENSOR_TYPE_LIGHT && (data[0] == 13 || data[0] == 14))
 		words = 4;
@@ -407,6 +489,8 @@ static int rawdata(struct hf_device *hf, int type, int on)
 
 	if (!present(type))
 		return -ENODEV;
+	if (!nano.sensor[type].cali_words)
+		return -EOPNOTSUPP;
 	req.req.sensorType = type - ID_OFFSET;
 	req.req.action = SENSOR_HUB_RAW_DATA;
 	req.req.data[0] = !!on;
@@ -508,6 +592,29 @@ static int decode(const struct data_unit_t *src, struct hf_manager_event *out, s
 	case DATA_ACTION:
 		if (vector) {
 			out->accurancy = src->accelerometer_t.status;
+		} else if (type == SENSOR_TYPE_ORIENTATION ||
+			   type == SENSOR_TYPE_ROTATION_VECTOR ||
+			   type == SENSOR_TYPE_GAME_ROTATION_VECTOR ||
+			   type == SENSOR_TYPE_GEOMAGNETIC_ROTATION_VECTOR) {
+			out->accurancy = src->orientation_t.status;
+			count = 4;
+		} else if (type == SENSOR_TYPE_GRAVITY ||
+			   type == SENSOR_TYPE_LINEAR_ACCELERATION) {
+			out->accurancy = src->accelerometer_t.status;
+			count = 3;
+		} else if (type == SENSOR_TYPE_STEP_COUNTER ||
+			   type == SENSOR_TYPE_STEP_DETECTOR ||
+			   type == SENSOR_TYPE_TILT_DETECTOR ||
+			   type == SENSOR_TYPE_DEVICE_ORIENTATION ||
+			   type == SENSOR_TYPE_PICK_UP_GESTURE ||
+			   type == SENSOR_TYPE_SIGNIFICANT_MOTION ||
+			   type == SENSOR_TYPE_WAKE_GESTURE ||
+			   type == SENSOR_TYPE_GLANCE_GESTURE ||
+			   type == SENSOR_TYPE_IN_POCKET || type == SENSOR_TYPE_FLAT ||
+			   type == SENSOR_TYPE_STATIONARY_DETECT ||
+			   type == SENSOR_TYPE_MOTION_DETECT ||
+			   type == SENSOR_TYPE_ANSWER_CALL) {
+			count = 1;
 		} else if (type == SENSOR_TYPE_PROXIMITY) {
 			out->word[0] = src->proximity_t.oneshot;
 			out->word[1] = src->proximity_t.steps;

@@ -247,7 +247,15 @@ This rare hardware error path and firmware retention need board testing.
   are published. A negative firmware response skips that handle. An
   invalid reply or empty list aborts startup. The bridge retains the
   J10 gains and magnetometer library name and uses one-based HAL types
-  and zero-based SCP IDs. Virtual and fused sensors are not advertised.
+  and zero-based SCP IDs.
+* Once all six physical channels seen on J10 are present, register the
+  34 firmware algorithms from stock mtk_nanohub_init_sensor_info. These
+  include the factory streams and vendor triggers. Keep on-change and
+  one-shot rates across batch requests. The firmware supplies the data.
+  HF receives three components for gravity and linear acceleration, four
+  for attitude and rotation, and one for steps and gesture states. Raw
+  mode, factory configuration, calibration and self-test remain limited
+  to physical channels.
 * Synchronize AP boottime and CNTVCT on registration and every 10 seconds.
   Require the board's 13 MHz timer. Capture each write pointer, SCP time
   and counter pair in the IRQ. A worker compensates for transport delay
@@ -292,6 +300,8 @@ with increasing timestamps and at least one change in the three axes,
 and wait for a flush event. The other options are `light`, `luxb` and
 `prox`. These request a 100 ms period or on-change reports for proximity.
 They require a data event and a flush event within the polling window.
+The probe sends FLUSH after the sample target or after two seconds,
+whichever comes first. It reports the reply separately on timeout.
 The probe issues a disable command on all paths
 after a successful enable. A stationary sensor may fail the variation
 check. These tests exercise the kernel API. They do not establish HAL
@@ -342,8 +352,8 @@ ICM40607 accelerometer and gyro, AKM09918 magnetometer, BU27030 light,
 TMD2755 proximity and TSL2540 secondary light. The first accelerometer
 enable failed with EPROTO before the single-frame WRITE changes.
 
-Runtime DVFS, other SCP IRQ consumers, wake interrupts, virtual
-sensors, factory configuration and sensor calibration remain open. The standalone Hall sensor on I2C9 uses a separate
+Runtime DVFS, other SCP IRQ consumers, wake interrupts, factory
+configuration and sensor calibration remain open. The standalone Hall sensor on I2C9 uses a separate
 interface. Verify HAL enumeration, timestamped events and suspend/resume
 on hardware before marking any SCP sensor usable.
 
@@ -418,5 +428,43 @@ adb push ndk-probe /data/local/tmp/
 adb shell 'chmod 755 /data/local/tmp/ndk-probe && /data/local/tmp/ndk-probe'
 ```
 
-Exit status zero covers the three continuous sensors. Check the remaining
-event counts separately, since on-change sensors can remain silent.
+The default probe requests the six physical channels. Use
+`ndk-probe --extended` for 18 subscriptions including fused sensors,
+uncalibrated vectors, step counter, device orientation and NonUI.
+Use `ndk-probe --all` to request every Android handle, including both
+step detectors. Exit zero requires successful subscriptions and releases.
+Each standard vector must also deliver at least 16 samples with changes
+and increasing timestamps. Inspect event counts separately for the other
+handles, especially signals that require a physical trigger.
+
+## Firmware algorithm channels on 082
+
+The same Cezanne reported 33 Android handles on 4.14.357, 081 and 082.
+The kernel HF manager exposed 40 channels on 4.14, six on 081 and 40
+on 082. Type, gain, name and vendor match 4.14 for all 40 channels.
+The HAL exposes some HF channels indirectly and handles others itself.
+
+The 6.5 second extended probe on 081 failed to subscribe to all six
+fusion handles below, plus step counter, device orientation and NonUI.
+All nine returned -22. On 082 all 18 subscriptions succeeded. NonUI
+returned one event, and the six fusion streams had increasing timestamps.
+
+| Android handle | Sensor | 4.14 events | 081 events | 082 events |
+| --- | --- | ---: | ---: | ---: |
+| 3 | Orientation | 328 | 0 | 329 |
+| 9 | Gravity | 327 | 0 | 328 |
+| 10 | Linear acceleration | 328 | 0 | 328 |
+| 11 | Rotation vector | 327 | 0 | 328 |
+| 15 | Game rotation vector | 326 | 0 | 327 |
+| 20 | Geomagnetic rotation vector | 327 | 0 | 327 |
+
+On 082 all 33 handles enabled and disabled during each full scan.
+19 delivered events at rest. A second scan spanning a display sleep
+transition also received two AOD events, for 20 reporting handles.
+The six fusion streams each delivered 324 samples during this scan.
+After cleanup, only the original system subscriptions remained active.
+
+The stationary 4.14 and 082 extended runs both received zero events
+for step count, device orientation and LUX_B. The HF probe on 081 and
+082 received a LUX_B flush completion with no data in three seconds.
+Verify physical triggers, accuracy and system sleep separately.

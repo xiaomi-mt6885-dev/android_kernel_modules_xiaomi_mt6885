@@ -20,6 +20,15 @@ static ssize_t hf_write(int fd, const void *buf, size_t bytes);
 static ssize_t hf_read(int fd, void *buf, size_t bytes);
 static int hf_poll(struct pollfd *p, nfds_t n, int timeout);
 static int hf_close(int fd);
+static int elapsed;
+static int hf_clock(clockid_t id, struct timespec *ts)
+{
+	assert(id == CLOCK_MONOTONIC);
+	ts->tv_sec = elapsed / 1000;
+	ts->tv_nsec = (elapsed % 1000) * 1000000;
+	return 0;
+}
+#define clock_gettime hf_clock
 #define main probe
 #define open hf_open
 #define ioctl hf_ioctl
@@ -30,12 +39,12 @@ static int hf_close(int fd);
 @PROBE@
 #undef main
 static int type, enabled, flushed, sent, disabled, quiet;
-static enum { OK, EMPTY, STALE, STATIC_SAMPLE, TRUNCATED, NO_FLUSH, TIMED_OUT } scenario;
+static enum { OK, EMPTY, STALE, STATIC_SAMPLE, TRUNCATED, NO_FLUSH, FLUSH_ONLY, TIMED_OUT } scenario;
 static int hf_open(const char *name, int flags)
 {
 	assert(!strcmp(name, "/dev/hf_manager"));
 	assert(flags == ((type ? O_RDWR : O_RDONLY) | O_CLOEXEC));
-	enabled = flushed = sent = disabled = 0;
+	enabled = flushed = sent = disabled = elapsed = 0;
 	return 5;
 }
 static int hf_ioctl(int fd, unsigned long op, void *buf)
@@ -61,7 +70,11 @@ static ssize_t hf_write(int fd, const void *buf, size_t bytes)
 		assert(!enabled && c->delay == (vector(type) ? 20000000 : 100000000) && !c->latency);
 		enabled++;
 	} else if (c->action == HF_MANAGER_SENSOR_FLUSH) {
-		assert(enabled && !flushed && sent == (vector(type) ? 16 : 1));
+		assert(enabled && !flushed);
+		if (scenario == TIMED_OUT || scenario == FLUSH_ONLY)
+			assert(elapsed == 2000 && !sent);
+		else
+			assert(sent == (vector(type) ? 16 : 1));
 		flushed++;
 	} else {
 		assert(enabled && !disabled && c->action == HF_MANAGER_SENSOR_DISABLE);
@@ -74,7 +87,12 @@ static int hf_poll(struct pollfd *p, nfds_t n, int timeout)
 {
 	assert(n == 1 && p->fd == 5 && p->events == POLLIN && timeout <= 3000 && timeout > 0);
 	p->revents = POLLIN;
-	return scenario != TIMED_OUT && !(scenario == NO_FLUSH && flushed);
+	if (scenario == TIMED_OUT || (scenario == NO_FLUSH && flushed) ||
+	    (scenario == FLUSH_ONLY && flushed != 1)) {
+		elapsed += timeout;
+		return 0;
+	}
+	return 1;
 }
 static ssize_t hf_read(int fd, void *buf, size_t bytes)
 {
@@ -84,6 +102,8 @@ static ssize_t hf_read(int fd, void *buf, size_t bytes)
 	e->sensor_type = type;
 	if (flushed) {
 		e->action = FLUSH_ACTION;
+		if (scenario == FLUSH_ONLY)
+			flushed++;
 		return sizeof(*e);
 	}
 	assert(sent < 16);
@@ -96,6 +116,8 @@ static ssize_t hf_read(int fd, void *buf, size_t bytes)
 static int hf_close(int fd)
 {
 	assert(fd == 5 && !enabled);
+	if (scenario == TIMED_OUT || scenario == FLUSH_ONLY)
+		assert(elapsed == 3000 && flushed == 1 + (scenario == FLUSH_ONLY));
 	assert(disabled == (type && scenario != EMPTY));
 	return 0;
 }

@@ -101,10 +101,15 @@ static int sample(int fd, int type)
 {
 	struct pollfd p = {.fd = fd, .events = POLLIN};
 	struct hf_manager_event events[16];
-	int64_t first = 0, last = 0, end = now_ms() + 3000;
+	const int needed = vector(type) ? 16 : 1;
+	int64_t first = 0, last = 0, start = now_ms();
+	int64_t flush_at = start + 2000, end = start + 3000;
 	int n = 0, changed = 0;
 	int32_t prev[3] = {0};
-	bool flush = false;
+	bool sent = false, flushed = false;
+
+	if (start < 0)
+		return -1;
 
 	for (;;) {
 		int64_t now = now_ms();
@@ -115,13 +120,26 @@ static int sample(int fd, int type)
 			return -1;
 		if (now >= end)
 			break;
-		rc = poll(&p, 1, end - now);
+		/* Reserve the last second for a flush even on a silent channel. */
+		if (!sent && (n >= needed || now >= flush_at)) {
+			if (command(fd, type, HF_MANAGER_SENSOR_FLUSH)) {
+				int err = errno;
+
+				fprintf(stderr, "type=%d data=%d flush_sent=0 errno=%d\n",
+					type, n, err);
+				errno = err;
+				return -1;
+			}
+			sent = true;
+			continue;
+		}
+		rc = poll(&p, 1, (sent ? end : flush_at) - now);
 		if (rc < 0 && errno == EINTR)
 			continue;
 		if (rc < 0)
 			return -1;
 		if (!rc)
-			break;
+			continue;
 		if (!(p.revents & POLLIN)) {
 			errno = EIO;
 			return -1;
@@ -138,13 +156,9 @@ static int sample(int fd, int type)
 
 			if (e->sensor_type != type)
 				continue;
-			if (flush && e->action == FLUSH_ACTION) {
-				printf("type=%d data=%d changes=%d span_ns=%" PRId64 " flush=1\n",
-				       type, n, changed, last - first);
-				if (!vector(type) || changed)
-					return 0;
-				errno = ENODATA;
-				return -1;
+			if (sent && e->action == FLUSH_ACTION) {
+				flushed = true;
+				continue;
 			}
 			if (e->action != DATA_ACTION)
 				continue;
@@ -164,14 +178,17 @@ static int sample(int fd, int type)
 				printf("t_ns=%" PRId64 " xyz=%d/%d/%d accuracy=%u\n",
 				       last, prev[0], prev[1], prev[2], e->accurancy);
 		}
-		if (!flush && n >= (vector(type) ? 16 : 1)) {
-			if (command(fd, type, HF_MANAGER_SENSOR_FLUSH))
-				return -1;
-			flush = true;
+		if (flushed && n >= needed) {
+			printf("type=%d data=%d changes=%d span_ns=%" PRId64 " flush=1\n",
+			       type, n, changed, last - first);
+			if (!vector(type) || changed)
+				return 0;
+			errno = ENODATA;
+			return -1;
 		}
 	}
-	fprintf(stderr, "timeout type=%d data=%d changes=%d flush_sent=%d\n",
-		type, n, changed, flush);
+	fprintf(stderr, "timeout type=%d data=%d changes=%d flush_sent=%d flush=%d\n",
+		type, n, changed, sent, flushed);
 	errno = ETIMEDOUT;
 	return -1;
 }
