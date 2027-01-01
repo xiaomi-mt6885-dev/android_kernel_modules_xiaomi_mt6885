@@ -183,3 +183,36 @@ restored 420000 uA in the first sample at 450 ms. Net battery current
 was still negative under the running system load. This test covers a
 PC connection only. It establishes neither DCP ramp-up nor higher-voltage
 fast charging.
+
+## Comparing GM30 and the pack counter
+
+Run `bash cezanne/charge/test-gm30.sh` on the host. For a read-only J10
+check from a POSIX shell with a single target, run
+`adb shell sh < cezanne/charge/read-gm30.sh`. The script identifies the
+device and prints the vendor property independently of the GM30 result.
+
+* If the shell can read /mnt/vendor/nvcfg/fg/old_fg_data, the script checks
+  the 216-byte record and its four header words (88, 764, 216, 1). The
+  saved bat_cycle and signed bat_cycle_ncar are little-endian words at
+  0x28 and 0xd0 in this ROM. A malformed record fails the check.
+* If the snapshot is inaccessible on 4.14, the script reads the most recent
+  GM3_old_data or FGADC sample in the kernel log. This requires permission
+  to read dmesg. A missing or incomplete last sample fails the check.
+  This output describes a logged value. It cannot establish freshness.
+
+On this device the 086d snapshot contained 362 and -6137. The vendor
+fuelgauged process was restarting, so these were saved values from an
+earlier boot. On reboot to 4.14.357 the kernel reported a CRC-checked
+pack count of 512 at 2.17 s. At 13.98 s fuelgauged restored 362 and
+-6137, and the kernel logged matching GM30 counts of 362. By 27.69 s
+a new GM3_old_data line contained 362 and -10006. Subsequent FGADC lines
+still showed 362. The discharge threshold was 44071 in 0.1 mAh units.
+
+The local 4.14 reference routes battery, bms and batt_verify count reads
+to one cached DS28E16 result. All three exposed 512 on the phone and
+persist.vendor.sys.cyclecount also held 512. The local reference and
+the booted 4.14 build have different revisions. These matching values
+do not independently verify pack history. The GM30 algorithm can lose
+history on reset or while offline. Neither count is a verified lifetime
+total. The diagnostic never changes a property, the saved record or
+the chip counter.
