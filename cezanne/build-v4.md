@@ -45,3 +45,11 @@ Set `J10_SENSOR_HUB=1` to include automatic SCP calibration and Nanohub
 before the stock sensor HAL starts. This opt-in path needs the same
 Cezanne 4.14 sources. See [sensor testing](sensors/README.md) for the
 081 Android results and remaining suspend and calibration checks.
+
+## Board and charger temperatures
+
+Set `J10_BOARD_TEMP=1` to build the [five J10 temperature inputs](thermal/README.md).
+This path uses the MT6360 ADC and the AP AUXADC from the modem build. It
+adds two ADC consumers to the base DT in vendor_boot. The overlay and
+the Android vendor partition stay unchanged. The driver only measures
+temperatures. CPU and GPU protection and charger policy are separate.

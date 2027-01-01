@@ -26,6 +26,8 @@ parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
 parser.add_argument('--btif', action='store_true',
                     help='Register the J10 BTIF transport and clock without starting the radio')
+parser.add_argument('--board-temp', action='store_true',
+                    help='Expose the J10 board, connector and charger temperatures')
 parser.add_argument('--radio-core', action='store_true',
                     help='Stage wireless-regdb and load rfkill, cfg80211 and bluetooth')
 parser.add_argument('--scp-supply', action='store_true',
@@ -37,6 +39,8 @@ parser.add_argument('--imx682', action='store_true',
 parser.add_argument('--hall', action='store_true', help='Load the AKM09970 Hall sensor')
 parser.add_argument('--reboot', action='store_true', help='Load the J10 fastboot notifier after the RTC')
 args = parser.parse_args()
+if args.board_temp and not args.modem:
+    parser.error('--board-temp requires the J10 AUXADC from --modem')
 if args.sensor_hub and not args.scp_supply:
     parser.error('--sensor-hub requires --scp-supply')
 if args.imx682 and not args.fan53870:
@@ -242,6 +246,13 @@ sp.check_call(['fdtput', '-c', dt, adc])
 put(adc, 'compatible', 'mediatek,mt6360-adc')
 cells(adc, '#io-channel-cells', 1)
 cells(adc, 'phandle', 0x302)
+if args.board_temp:
+    for role, name, channel in [('usb', 'ts', 10), ('charger', 'temp-jc', 8)]:
+        node = f'/j10-{role}-temp'
+        sp.check_call(['fdtput', '-c', dt, node])
+        put(node, 'compatible', f'xiaomi,cezanne-{role}-temp')
+        cells(node, 'io-channels', 0x302, channel)
+        put(node, 'io-channel-names', name)
 cells('/battery', 'io-channels', 0x302, 3)
 put('/battery', 'io-channel-names', 'vsys')
 charger = pmu + '/charger'
@@ -468,6 +479,11 @@ if args.modem:
             raise ValueError(f'Invalid {name} module or missing prerequisites {missing}')
         loaded.add(name.replace('-', '_'))
     graphics = graphics.rstrip() + b'\n' + ('\n'.join(modem) + '\n').encode()
+if args.board_temp:
+    auxadc = b'j10-auxadc\n'
+    if graphics.splitlines().count(auxadc.rstrip()) != 1:
+        raise ValueError('Expected one J10 AUXADC provider')
+    graphics = graphics.replace(auxadc, auxadc + b'j10-board-temp\n')
 # init checks the read-only MFG ready flag before Kbase.
 entries['graphics.load'] = entry(0o100644, graphics)
 for key in ('force_debuggable', 'adb_debug.prop', 'userdebug_plat_sepolicy.cil'):
@@ -551,7 +567,15 @@ if args.sensor_hub:
     for name in hub:
         assert actual[f'lib/modules/{name}.ko'][1] == (out / 'ko' / f'{name}.ko').read_bytes()
 if modem:
-    assert order[-len(modem):] == modem
+    if args.board_temp:
+        assert order.count('j10-board-temp') == 1
+        assert order.index('j10-board-temp') == order.index('j10-auxadc') + 1
+        assert actual['lib/modules/j10-board-temp.ko'][1] == (out / 'ko/j10-board-temp.ko').read_bytes()
+        assert order.index('mt6360-adc') < order.index('j10-board-temp')
+    md_order = list(order)
+    if args.board_temp:
+        md_order.remove('j10-board-temp')
+    assert md_order[-len(modem):] == modem
     assert order.index('j10-auxadc') < order.index('ccci_auxadc')
     assert order.index('md-power') < order.index('ccci_md_all')
     for name in modem:

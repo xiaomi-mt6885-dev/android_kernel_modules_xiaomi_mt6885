@@ -68,6 +68,12 @@ if [[ ${J10_SENSOR_HUB:-0} == 1 ]]; then
 fi
 CAMERA_OUT="$OUT/camera" bash cezanne/camera/build.sh
 bash cezanne/modem.sh
+temp_args=()
+if [[ ${J10_BOARD_TEMP:-0} == 1 ]]; then
+    BOARD_TEMP_OUT="$OUT/board-temp" bash cezanne/thermal/build.sh
+    cp "$OUT/board-temp/j10-board-temp.ko" "$OUT/ko/"
+    temp_args+=(--board-temp)
+fi
 
 # Use the SPI1 regulator and the ISEE variant built together with Goodix.
 cp "$OUT/spi067/ko/"{mt6360-regulator,j10-spi1}.ko "$OUT/ko/"
@@ -75,7 +81,10 @@ cp "$OUT/fp068/ko/"{isee,j10-goodix}.ko "$OUT/ko/"
 cp "$OUT/camera/cez-fan53870.ko" "$OUT/ko/"
 cp "$OUT/akm068/ko/j10-akm09970.ko" "$OUT/ko/"
 python3 -B cezanne/pack.py "$GKI" "$OUT" "$BACKUPS" \
-    --peripherals --goodix --hall --fan53870 --conn-clock --btif "${radio_args[@]}" --scp-supply "${sensor_args[@]}" --imx682 --reboot --modem "$MD_OUT/ko"
+    --peripherals --goodix --hall --fan53870 --conn-clock --btif "${radio_args[@]}" --scp-supply "${sensor_args[@]}" --imx682 --reboot "${temp_args[@]}" --modem "$MD_OUT/ko"
+if [[ ${J10_BOARD_TEMP:-0} == 1 ]]; then
+    bash cezanne/thermal/test.sh "$OUT/merged.dtb"
+fi
 (
     cd "$OUT"
     sha256sum v4-current/{boot,vendor_boot}.img merged.dtb > SHA256SUMS
