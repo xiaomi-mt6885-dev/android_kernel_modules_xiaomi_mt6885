@@ -15,7 +15,32 @@
 +	}
 --- cs35l41.c
 +++ cs35l41.c
-@@ -333,0 +334,3 @@
+@@ -16,0 +17 @@
++#include <linux/of.h>
+@@ -333,0 +335,3 @@
 +	/* J10 vendor audio_device.xml uses the original mixer name. */
 +	SOC_SINGLE_TLV("AMP PCM Gain", CS35L41_AMP_GAIN_CTRL, 5, 0x14, 0,
 +		       amp_gain_tlv),
+@@ -761 +765 @@
+-	u8 asp_wl;
++	u8 asp_wl, asp_width;
+@@ -774,0 +779,6 @@
++	asp_width = asp_wl;
++	if (of_machine_is_compatible("xiaomi,cezanne")) {
++		/* J10 carries up to 24 valid bits in each physical I2S slot. */
++		asp_width = params_physical_width(params);
++		asp_wl = min_t(u8, asp_wl, 24);
++	}
+@@ -783 +793 @@
+-				   asp_wl << CS35L41_ASP_WIDTH_RX_SHIFT);
++				   asp_width << CS35L41_ASP_WIDTH_RX_SHIFT);
+@@ -790 +800 @@
+-				   asp_wl << CS35L41_ASP_WIDTH_TX_SHIFT);
++				   asp_width << CS35L41_ASP_WIDTH_TX_SHIFT);
+@@ -915,0 +926,6 @@
++
++	/* The J10 speaker amp uses reversed polarity. */
++	if (of_machine_is_compatible("xiaomi,cezanne") &&
++	    device_property_read_bool(cs35l41->dev, "cirrus,invert-pcm"))
++		return regmap_set_bits(cs35l41->regmap, CS35L41_AMP_DIG_VOL_CTRL,
++				       CS35L41_AMP_INV_PCM_MASK);

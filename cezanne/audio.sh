@@ -26,6 +26,7 @@ snd-soc-wm-adsp-y := wm_adsp.o
 KBUILD
 cp cezanne/j10-amp.h "$a/codecs/"
 echo "d3a4c81441127502c7fcc62886753c49cd946211681a78014f2132dd7abd7bfc  $a/codecs/wm_adsp.c" | sha256sum -c -
+echo "46d400418b46d167dbbb98d4a94f3f85e37e070ffcb6930bad0890d162d4119e  $a/codecs/cs35l41.c" | sha256sum -c -
 patch -s -d "$a/codecs" -p0 < cezanne/j10-amp.patch
 build codecs "$a/cirrus/Module.symvers"
 for f in "$a"/{cirrus,codecs}/*.ko; do llvm-strip --strip-debug -o "$o/ko/${f##*/}" "$f"; done
