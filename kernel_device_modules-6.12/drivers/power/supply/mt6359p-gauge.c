@@ -756,6 +756,9 @@ int soff_reset_set(struct mtk_gauge *gauge,
 int ncar_reset_set(struct mtk_gauge *gauge,
 	struct mtk_gauge_sysfs_field_info *attr, int val)
 {
+	/* A reset breaks continuity even if the next sample is also zero. */
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		gauge->j10_history.invalid = true;
 	regmap_update_bits(gauge->regmap,
 		PMIC_FG_N_CHARGE_RST_ADDR,
 		PMIC_FG_N_CHARGE_RST_MASK
@@ -1475,6 +1478,138 @@ static int j10_decode_car(u32 raw, int r_fg, int tune, int *val)
 	return 0;
 }
 
+/* One GM30 record and one hardware discharge epoch, under gauge->ops_lock.
+ * NCAR already includes the partial discharge in old_fg_data. Never add
+ * that field again, and never reset the PMIC to acknowledge a crossing.
+ */
+static int j10_read_ncar(struct mtk_gauge *gauge, int *value)
+{
+	unsigned int low = 0, high = 0;
+	u32 raw;
+	int ret, release;
+
+	ret = pre_gauge_update(gauge);
+	if (!ret)
+		ret = regmap_read(gauge->regmap, PMIC_FG_NCAR_15_00_ADDR, &low);
+	if (!ret)
+		ret = regmap_read(gauge->regmap, PMIC_FG_NCAR_31_16_ADDR, &high);
+	release = post_gauge_update(gauge);
+	if (ret || release)
+		return -EAGAIN;
+	raw = (low & 0xffff) | (high << 16);
+	/* Positive NCAR is invalid even when it rounds down to zero. */
+	if (raw && !(raw & BIT(31)))
+		return -ERANGE;
+	/* Calibration can be updated outside ops_lock. Use the checked pair. */
+	return j10_decode_car(raw, DEFAULT_R_FG, 1000, value);
+}
+
+static int j10_parse_history(const char *buf, size_t count, struct j10_history *h)
+{
+	char line[48], *cursor = line, *part;
+	int fields[3], i;
+
+	if (!count || count >= sizeof(line) || buf[count - 1] != '\n' ||
+	    memchr(buf, '\0', count) || memchr(buf, '\n', count - 1))
+		return -EINVAL;
+	memcpy(line, buf, count);
+	line[count - 1] = '\0';
+	for (i = 0; i < 3; i++) {
+		part = strsep(&cursor, " ");
+		if (!part || kstrtoint(part, 10, &fields[i]))
+			return -EINVAL;
+	}
+	/* J10 Qmax 30000..50000 with aging factor 9000..10000. */
+	if (cursor || fields[0] < 0 || fields[2] < 27000 || fields[2] > 50000 ||
+	    fields[1] > 0 || fields[1] <= -fields[2])
+		return -ERANGE;
+	h->cycles = fields[0];
+	h->ncar = fields[1];
+	h->threshold = fields[2];
+	return 0;
+}
+
+static int j10_sample_history(struct mtk_gauge *gauge, struct j10_history *h,
+			      bool importing, int *cycles)
+{
+	struct mtk_battery *gm = gauge->gm;
+	int ret, ncar, complete;
+
+	if (!h->threshold || h->invalid)
+		return -ENODATA;
+	if (!gm->is_probe_done || gm->disableGM30 || !gm->algo.active)
+		return -ENODATA;
+	if (gm->bat_plug_out || !j10_rtc_soc_valid(gauge, gauge->hw_status.gspare3_reg) ||
+	    READ_ONCE(gauge->hw_status.r_fg_value) != DEFAULT_R_FG ||
+	    READ_ONCE(gm->fg_cust_data.car_tune_value) != 1000)
+		goto discontinuity;
+
+	ret = j10_read_ncar(gauge, &ncar);
+	if (ret == -EAGAIN)
+		return ret;
+	/* An old snapshot cannot attest to a rollover before first import. */
+	if (ret || ncar > h->ncar || (importing && ncar <= -h->threshold))
+		goto discontinuity;
+	complete = div_s64(-(s64)ncar, h->threshold);
+	if (complete > INT_MAX - h->cycles)
+		goto discontinuity;
+	h->ncar = ncar;
+	*cycles = h->cycles + complete;
+	return 0;
+
+discontinuity:
+	h->invalid = true;
+	return -ENODATA;
+}
+
+int j10_gm30_cycles(struct mtk_battery *gm, int *cycles)
+{
+	struct mtk_gauge *gauge;
+	int ret;
+
+	if (!gm || !gm->gauge)
+		return -ENODATA;
+	gauge = gm->gauge;
+	mutex_lock(&gauge->ops_lock);
+	ret = j10_sample_history(gauge, &gauge->j10_history, false, cycles);
+	mutex_unlock(&gauge->ops_lock);
+	return ret ? -ENODATA : 0;
+}
+
+static ssize_t gm30_restore_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct mtk_gauge *gauge = power_supply_get_drvdata(psy);
+	struct j10_history h = {};
+	struct mtk_battery_manager *bm;
+	int cycles, ret;
+
+	ret = j10_parse_history(buf, count, &h);
+	if (ret)
+		return ret;
+	mutex_lock(&gauge->ops_lock);
+	if (gauge->j10_history.threshold || gauge->j10_history.invalid)
+		ret = -EALREADY;
+	else {
+		ret = j10_sample_history(gauge, &h, true, &cycles);
+		/* A known discontinuity cannot be repaired by later discharge. */
+		if (!ret || h.invalid)
+			gauge->j10_history = h;
+	}
+	mutex_unlock(&gauge->ops_lock);
+	if (ret)
+		return ret;
+
+	dev_info(dev, "GM30 cycles=%d NCAR=%d threshold=%d\n",
+		 cycles, h.ncar, h.threshold);
+	bm = gauge->gm->bm;
+	if (bm && !IS_ERR_OR_NULL(bm->bs_data.psy))
+		power_supply_changed(bm->bs_data.psy);
+	return count;
+}
+static DEVICE_ATTR_WO(gm30_restore);
+
 void read_fg_hw_info_ncar(struct mtk_gauge *gauge_dev)
 {
 	unsigned int uvalue32_NCAR = 0;
@@ -2039,7 +2174,14 @@ static void fgauge_read_RTC_boot_status(struct mtk_gauge *gauge)
 	u8 spare3_reg = 0;
 	int spare3_reg_valid = 0;
 
-	regmap_read(gauge->regmap, PMIC_HWCID_ADDR, &hw_id);
+	if (regmap_read(gauge->regmap, PMIC_HWCID_ADDR, &hw_id)) {
+		/* The plug flag polarity depends on the PMIC revision. */
+		gauge->hw_status.rtc_invalid = 1;
+		gauge->hw_status.is_bat_plugout = 1;
+		gauge->hw_status.bat_plug_out_time = 31;
+		bm_err(gauge->gm, "[%s] failed to read PMIC ID\n", __func__);
+		return;
+	}
 	hw_id =	(hw_id & (PMIC_HWCID_MASK << PMIC_HWCID_SHIFT))
 		>> PMIC_HWCID_SHIFT;
 	spare0_reg = get_rtc_spare0_fg_value(gauge);
@@ -3920,10 +4062,19 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	gauge->psy_cfg.fwnode = dev_fwnode(&pdev->dev);
 	gauge->psy = power_supply_register(&pdev->dev, &gauge->psy_desc,
 			&gauge->psy_cfg);
+	if (IS_ERR(gauge->psy))
+		return PTR_ERR(gauge->psy);
 	mt6359_sysfs_create_group(gauge);
 	initial_set(gauge, 0, 0);
 	battery_init(pdev);
 	adc_cali_cdev_init(pdev);
+	if (of_machine_is_compatible("xiaomi,cezanne") &&
+	    of_property_read_bool(gauge->gm->profile_node, "mediatek,kernel-gauge") &&
+	    of_property_read_bool(pdev->dev.of_node, "xiaomi,gm30-restore")) {
+		ret = device_create_file(&gauge->psy->dev, &dev_attr_gm30_restore);
+		if (ret)
+			dev_warn(&pdev->dev, "GM30 import unavailable: %d\n", ret);
+	}
 
 	return 0;
 }
@@ -3937,8 +4088,10 @@ static void mt6359_gauge_remove(struct platform_device *pdev)
 {
 	struct mtk_gauge *gauge = platform_get_drvdata(pdev);
 
-	if (gauge)
+	if (gauge) {
+		device_remove_file(&gauge->psy->dev, &dev_attr_gm30_restore);
 		devm_kfree(&pdev->dev, gauge);
+	}
 }
 
 MODULE_DEVICE_TABLE(of, mt6359_gauge_of_match);

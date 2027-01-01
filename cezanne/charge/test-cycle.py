@@ -5,7 +5,7 @@ r"""Run the J10 cycle-count regression on the host with CC=gcc or CC=clang.
 From modules/ run python3 cezanne/charge/test-cycle.py for the source check.
 To include the merged board and the packed J10 v4 PLATFORM ramdisk, run
 
-    p=../out/j10-069/combo087
+    p=../out/j10-069/combo089
     CC=clang python3 cezanne/charge/test-cycle.py --dtb "$p/merged.dtb" \
         --vendor-boot "$p/v4-current/vendor_boot.img"
 
@@ -50,6 +50,19 @@ def check_source(tmp):
     require(len(cases) == 1 and cases[0].rstrip().endswith('break;'),
             'expected one complete cycle case in bs_psy_get_property')
     (tmp / 'cycle.inc').write_text(cases[0])
+    header = (SUPPLY / 'mtk_gauge.h').read_text()
+    history = re.search(r'struct j10_history \{.*?\n\};', header, re.S)
+    require(history, 'missing J10 history structure')
+    rtc = re.search(r'static inline bool j10_rtc_soc_valid\(.*?\n\}', header, re.S)
+    require(rtc, 'missing RTC continuity check')
+    (tmp / 'history.h').write_text(history.group() + '\n')
+    (tmp / 'rtc.h').write_text(rtc.group() + '\n')
+    body = gauge.split('static int j10_parse_history(', 1)[1]
+    (tmp / 'history.inc').write_text('static int j10_parse_history(' +
+                                      body.split('static DEVICE_ATTR_WO(gm30_restore);', 1)[0])
+    require('gauge->j10_history.invalid = true;' in
+            gauge.split('int ncar_reset_set(', 1)[1].split('\n}', 1)[0],
+            'NCAR reset leaves a live history')
     exe = tmp / 'test-cycle'
     sp.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O2', '-Wall', '-Werror',
             '-fsanitize=undefined', '-fno-sanitize-recover=all', '-I', tmp,
@@ -57,7 +70,7 @@ def check_source(tmp):
     sp.run([exe], cwd=tmp, check=True)
 
 
-def check_board(path):
+def check_board(path, expected):
     def get(node, prop, fmt='s'):
         return sp.check_output(['fdtget', '-t', fmt, path, node, prop], text=True).strip()
 
@@ -74,10 +87,19 @@ def check_board(path):
     require(get('/battery', 'gauge1', 'x') == get(gauge, 'phandle', 'x')
             and get(gauge, 'mediatek,battery-profile', 'x') == get('/battery', 'phandle', 'x'),
             'battery and gauge do not reference each other')
-    print(f'PASS {path.name} J10 kernel gauge and battery profile')
+    props = sp.check_output(['fdtget', '-p', path, gauge], text=True).split()
+    active = 'xiaomi,gm30-restore' in props
+    if expected is not None:
+        require(active == expected, 'unexpected GM30 import setting')
+    if active:
+        require(get(gauge, 'xiaomi,gm30-restore', 'x') == '', 'expected boolean import')
+        require(get('/battery', 'R_FG_VALUE', 'u') == '5' and
+                get('/battery', 'CAR_TUNE_VALUE', 'u') == '100', 'wrong J10 CAR calibration')
+    print(f'PASS {path.name} J10 kernel gauge and battery profile, GM30 import={active}')
+    return active
 
 
-def check_ramdisk(files):
+def check_ramdisk(files, active):
     # init.c consumes graphics.load from this cpio, including optional modules.
     require(b'/graphics.load\0' in files['cezanne-init'][1], 'missing J10 module loader')
     order = files['graphics.load'][1].decode().split()
@@ -91,15 +113,22 @@ def check_ramdisk(files):
     battery = files['lib/modules/mt6359p-battery.ko'][1]
     require(b'name=mt6359p_battery\0' in battery and b'xiaomi,cezanne\0' in battery,
             'expected J10 MT6359P battery module')
+    require(b'/mnt/vendor/nvcfg/fg/old_fg_data' not in files['cezanne-init'][1],
+            'unexpected early GM30 reader in cezanne-init')
+    if active:
+        require(b'xiaomi,gm30-restore\0' in battery and b'gm30_restore\0' in battery,
+                'incomplete GM30 import support in battery driver')
     # 086a linked j10-cycle into mt6359p-battery.ko, with no separate load entry.
+    # j10_cycle_car_sample is the new software CAR accumulator.
+    legacy = rb'j10-cycle|j10_cycle(?:s|_count|_register|_work|[.\x00])'
     for name, (_, data) in files.items():
         if name.endswith('.ko'):
-            require(not re.search(rb'j10[-_]cycle', name.encode() + b'\0' + data),
+            require(not re.search(legacy, name.encode() + b'\0' + data),
                     f'legacy j10-cycle in {name}')
     print(f'PASS graphics.load and {len(order)} modules, no legacy j10-cycle')
 
 
-def check_vendor(path, tmp):
+def check_vendor(path, tmp, expected):
     # J10 cezanne_v4.py emits one gzip PLATFORM fragment and a DT table.
     data = path.read_bytes()
     (magic, version, page, _, _, size, cmd, _, _, header, dt_size, _,
@@ -118,8 +147,8 @@ def check_vendor(path, tmp):
             'invalid J10 DT table')
     base = tmp / 'vendor-boot-base.dtb'
     base.write_bytes(data[dt + 64:dt + dt_size])
-    check_board(base)
-    check_ramdisk(read_cpio(gzip.decompress(data[page:page + size])))
+    active = check_board(base, expected)
+    check_ramdisk(read_cpio(gzip.decompress(data[page:page + size])), active)
 
 
 def main():
@@ -127,14 +156,17 @@ def main():
                                    formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument('--dtb', type=Path, help='merged J10 DTB')
     args.add_argument('--vendor-boot', type=Path, help='J10 v4 vendor_boot.img')
+    args.add_argument('--gm30-restore', action=argparse.BooleanOptionalAction,
+                      help='require GM30 import enabled or disabled in the supplied image')
     opts = args.parse_args()
     with TemporaryDirectory() as work:
         tmp = Path(work)
         check_source(tmp)
+        expected = opts.gm30_restore
         if opts.dtb:
-            check_board(opts.dtb)
+            expected = check_board(opts.dtb, expected)
         if opts.vendor_boot:
-            check_vendor(opts.vendor_boot, tmp)
+            check_vendor(opts.vendor_boot, tmp, expected)
 
 
 if __name__ == '__main__':

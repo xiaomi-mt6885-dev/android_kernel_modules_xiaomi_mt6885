@@ -238,6 +238,13 @@ enum gauge_irq {
 	GAUGE_IRQ_MAX
 };
 
+struct j10_history {
+	int cycles;
+	int ncar;
+	int threshold;
+	bool invalid;
+};
+
 struct mtk_gauge {
 	struct mt6397_chip *chip;
 	struct regmap *regmap;
@@ -305,6 +312,7 @@ struct mtk_gauge {
 	wait_queue_head_t  wait_que;
 	unsigned int gauge_update_flag;
 	struct hrtimer gauge_hrtimer;
+	struct j10_history j10_history;
 };
 
 /*
@@ -317,6 +325,8 @@ static inline bool j10_rtc_soc_valid(const struct mtk_gauge *gauge, u8 spare)
 	return !gauge->hw_status.rtc_invalid && !gauge->hw_status.is_bat_plugout &&
 		(spare & 0x80) && (spare & 0x7f) <= 100;
 }
+
+int j10_gm30_cycles(struct mtk_battery *gm, int *cycles);
 
 struct mtk_gauge_sysfs_field_info {
 	struct device_attribute attr;

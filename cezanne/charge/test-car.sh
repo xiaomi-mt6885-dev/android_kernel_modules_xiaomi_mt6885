@@ -7,8 +7,8 @@ tmp=$(mktemp -d)
 trap 'rm -f "$tmp"/{gauge.inc,cycle.inc,boot.inc,test}; rmdir "$tmp"' EXIT
 # Replay the actual CAR accessors and cycle callbacks.
 awk '
-  /^#define (PMIC_FG_(SW_READ_PRE|SW_CLEAR|LATCHDATA_ST|CAR_15_00|CAR_31_16)_(ADDR|MASK|SHIFT)|UNIT_CHARGE|DEFAULT_R_FG)[[:space:]]/ { print }
-  /^static int (pre_gauge_update|post_gauge_update|j10_decode_car|coulomb_get)\(/ { emit=1 }
+  /^#define (PMIC_FG_(SW_READ_PRE|SW_CLEAR|LATCHDATA_ST|N?CAR_15_00|N?CAR_31_16)_(ADDR|MASK|SHIFT)|UNIT_CHARGE|DEFAULT_R_FG)[[:space:]]/ { print }
+  /^static int (pre_gauge_update|post_gauge_update|j10_decode_car|j10_read_ncar|coulomb_get)\(/ { emit=1 }
   emit
   /^}/ { emit=0 }
 ' "$driver/../../../include/linux/mfd/mt6359p/registers.h" "$driver/mt6359p-gauge.c" > "$tmp/gauge.inc"

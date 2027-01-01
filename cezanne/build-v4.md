@@ -54,6 +54,15 @@ adds two ADC consumers to the base DT in vendor_boot. The overlay and
 the Android vendor partition stay unchanged. The driver only measures
 temperatures. CPU and GPU protection and charger policy are separate.
 
+## Saved GM30 cycles
+
+Set `J10_GM30_RESTORE=1` or pass `--gm30-restore` to pack.py to expose
+the J10 gauge's one-shot write-only input. The default is off. This
+changes the base DT in vendor_boot and leaves the overlay alone. The
+build does not install the [optional GM30 reader](charge/README.md#restoring-saved-gm30-cycles-on-618).
+It runs separately as a KernelSU module after Android finishes booting.
+Without a successful import, J10 returns ENODATA for cycle_count.
+
 ## GPS reserved memory
 
 Set `J10_GPS_MEMORY=1` or pass `--gps-memory` to pack.py to connect

@@ -1213,11 +1213,9 @@ static int bs_psy_get_property(struct power_supply *psy,
 		val->intval = bs_data->bat_technology;
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT: //sum(cycle * qmax) / sum(qmax)
-		/* The J10 kernel gauge has no persisted full-cycle history.
-		 * Its per-boot accumulator cannot report the pack lifetime.
-		 */
+		/* J10 has one pack. Report completed GM30 cycles without +1. */
 		if (of_machine_is_compatible("xiaomi,cezanne"))
-			return -ENODATA;
+			return j10_gm30_cycles(bm->gm1, &val->intval);
 		if (bm->gm1 != NULL)
 			if(!bm->gm1->bat_plug_out) {
 				cycle += (bm->gm1->bat_cycle + 1) *

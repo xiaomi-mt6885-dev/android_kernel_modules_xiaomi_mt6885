@@ -26,6 +26,8 @@ parser.add_argument('--conn-clock', action='store_true',
                     help='Register the MT6885 SCPSYS clock for CONSYS consumers')
 parser.add_argument('--btif', action='store_true',
                     help='Register the J10 BTIF transport and clock without starting the radio')
+parser.add_argument('--gm30-restore', action='store_true',
+                    help='Allow one read-only import of the J10 GM30 cycle history')
 parser.add_argument('--gps-memory', action='store_true',
                     help='Link the MT6885 GPS node to its existing reserved memory')
 parser.add_argument('--board-temp', action='store_true',
@@ -174,6 +176,8 @@ put('/battery', 'compatible', 'mediatek,battery manager')
 cells('/battery', 'gauge1', 0x301)
 cells('/battery', 'bootmode', 0xf0)
 cells('/battery', 'mediatek,kernel-gauge')
+if args.gm30_restore:
+    cells(gauge, 'xiaomi,gm30-restore')
 cells('/battery', 'RBAT_PULL_UP_R', 100000)
 cells('/battery', 'RBAT_PULL_UP_VOLT', 2800)
 cells('/battery', 'charge-full-design-microamp-hours', 4500000)
@@ -606,6 +610,10 @@ assert sp.check_output(['fdtget', '-t', 'u', merged, '/kp@10010000', 'mediatek,k
 assert order.index('kfifo_buf') < order.index('industrialio-triggered-buffer') < order.index('mt6360-adc')
 battery = actual['lib/modules/mt6359p-battery.ko'][1]
 assert battery == (out / 'ko/mt6359p-battery.ko').read_bytes()
+if args.gm30_restore:
+    assert b'xiaomi,gm30-restore\0' in battery and b'gm30_restore\0' in battery
+    assert sp.check_output(['fdtget', '-t', 'x', merged, '/pwrap@10026000/mt6359-pmic/gauge',
+                            'xiaomi,gm30-restore']).strip() == b''
 assert b'expected MT6359 MFD parent' in battery and b'waits for PMIC parent' not in battery
 # Emit both v4 components in a dedicated directory.
 target = out / 'v4-current'

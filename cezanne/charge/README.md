@@ -148,9 +148,9 @@ updates, matching the battery type in the J10 board driver.
 
 The DS28E16 page 2 result of 512 on this phone has no independent
 lifetime history to validate it. Both kernels used the same conversion
-and a valid CRC checks only the transfer. The kernel gauge accumulates
-discharge starting at boot, so the J10 battery returns ENODATA for
-cycle_count. No persistent pack or calibration data is changed.
+and a valid CRC checks only the transfer. The J10 battery returns ENODATA
+for cycle_count until the optional GM30 import succeeds. No persistent
+pack or calibration data is changed.
 
 The gauge's temperature-dependent Quse in
 0.1 mAh supplies charge_full and time_to_full_now. charge_counter scales
@@ -230,8 +230,9 @@ CC=clang python3 -B cezanne/charge/test-cycle.py --dtb "$OUT/merged.dtb" \
 ```
 
 The host harness compiles the cycle property case from the battery
-manager. J10 must return ENODATA without replacing the caller's value.
-Other boards retain their existing weighted gauge behavior. The image
+manager and the actual GM30 import and reporting functions. An unseeded
+J10 must return ENODATA without replacing the caller's value. Other boards
+retain their existing weighted gauge behavior. The image
 check verifies the kernel gauge references and RTC ordering, and scans
 the modules for the legacy reader even when linked into another module.
 It rejected the 086a battery module and accepted the 086d and 087 images.
@@ -280,3 +281,65 @@ The 086a replay starts at -1212 and resets before -221, -441 and -662.
 The total reaches 66.2 mAh, excluding the 121.2 mAh from before boot.
 The test also injects I/O faults and checks the legacy paths. This
 accumulator is separate from hardware NCAR and completed GM30 cycles.
+
+## Restoring saved GM30 cycles on 6.18
+
+Build the [v4 images](../build-v4.md) with `J10_GM30_RESTORE=1` for this
+test. The default build has no import node. The 088 early loader could
+not search the vendor mount under enforcing SELinux. The 089 loader has
+no GM30 code. A separate KernelSU module runs once at boot completion
+on Cezanne 6.18 with an opted-in MT6359P kernel gauge. It skips 4.14
+and has no service, policy rules, partition overlays or property changes.
+
+Run from the modules root with a fresh ZIP path. The builder uses
+aarch64-linux-gnu-gcc with static libc, readelf and Python 3. Verification
+rebuilds the importer with the same toolchain and checks every ZIP entry,
+permission and byte. Only the ZIP goes into the existing KernelSU manager.
+
+```sh
+m=cezanne/charge/gm30-ksu
+zip="$OUT/cezanne_gm30.zip"
+bash "$m/test.sh"
+bash cezanne/charge/test-restore.sh
+python3 -B "$m/build.py" "$zip"
+python3 -B "$m/build.py" --verify "$zip"
+python3 -B cezanne/charge/test-cycle.py --gm30-restore \
+    --dtb "$OUT/merged.dtb" --vendor-boot "$OUT/v4-current/vendor_boot.img"
+```
+
+The importer reads `/mnt/vendor/nvcfg/fg/old_fg_data` twice, checks its
+owner, permissions, layout and saved Quse, and writes one line to
+`/sys/class/power_supply/mtk-gauge/gm30_restore` (0200). The three fields
+are completed cycles, signed partial NCAR and the estimated discharge
+threshold in 0.1 mAh. For this ROM, the threshold is word 32 (Qmax)
+times word 7 (aging factor), divided by 10000 and rounded down. The
+two load factors apply only to the Quse consistency check. This estimate
+can differ from the threshold last programmed by the vendor algorithm.
+
+The driver checks the RTC, plug state, calibration and live NCAR. The
+PMIC already includes the partial discharge. Each full threshold of
+continuous negative NCAR adds one cycle to the saved baseline. A second
+import returns EALREADY. A known discontinuity invalidates the history
+for the boot, including a rollback observed on the first import. A
+transient register read failure leaves the history intact. The boot hook
+does not poll or retry. Disable or uninstall the module and reboot to
+remove the import. The driver keeps the imported data in memory only.
+
+A saved record cannot prove the battery's lifetime history. In particular,
+if the PMIC has already crossed a threshold before import, an unchanged
+record cannot establish which cycles were saved. The driver declines the
+import. It never resets NCAR or updates the vendor file, Maxim counter or
+persistent property. The 4.14 vendor fuelgauged protocol remains unsupported
+by this 6.18 kernel gauge.
+
+On 089 the first automatic import occurred at 60.18 s with 362 cycles,
+NCAR -11054 and an estimated threshold of 43921. The battery node, uevent
+and Android healthd agreed. The vendor property stayed at 512. A repeat
+write returned -114 (EALREADY) and the next three samples stayed at 362.
+The saved record had the same SHA-256 before and after the test. SELinux
+remained enforcing. Threshold crossings and simulated resets were checked
+in the host tests.
+
+A second 089 boot restored 362 at 61.58 s with NCAR -11116 and the same
+threshold. Before each import the node returned ENODATA and healthd
+logged its initial zero. These were consecutive warm boots on one pack.

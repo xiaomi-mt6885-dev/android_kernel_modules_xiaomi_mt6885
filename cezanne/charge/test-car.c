@@ -55,25 +55,35 @@ static struct {
 	u32 raw;
 	int io, fail, timeout, resets, hw_refresh, irq, version;
 	int pre, clears, releases, polls, reads, fail_read, after_reset;
-	bool latched;
+	int writes_applied;
+	bool read_pre, clear, apply_on_error, ncar;
 } hw;
 
 static int regmap_update_bits(void *map, unsigned int reg, unsigned int mask,
 			      unsigned int value)
 {
+	bool fail = ++hw.io == hw.fail;
+	bool *bit;
+
+	/* Attempt counters do not imply that the bus write took effect. */
 	assert(reg == PMIC_FG_SW_READ_PRE_ADDR && !(value & ~mask));
 	if (mask == BIT(PMIC_FG_SW_READ_PRE_SHIFT)) {
 		if (value)
 			hw.pre++;
 		else
 			hw.releases++;
-		hw.latched = !!value;
+		bit = &hw.read_pre;
 	} else {
 		assert(mask == BIT(PMIC_FG_SW_CLEAR_SHIFT));
 		if (!value)
 			hw.clears++;
+		bit = &hw.clear;
 	}
-	return ++hw.io == hw.fail ? -EIO : 0;
+	if (!fail || hw.apply_on_error) {
+		*bit = !!value;
+		hw.writes_applied++;
+	}
+	return fail ? -EIO : 0;
 }
 
 static int regmap_read(void *map, unsigned int reg, unsigned int *value)
@@ -82,12 +92,12 @@ static int regmap_read(void *map, unsigned int reg, unsigned int *value)
 		return -EIO;
 	if (reg == PMIC_FG_LATCHDATA_ST_ADDR) {
 		hw.polls++;
-		*value = (hw.timeout == 2 || (hw.timeout != 1 && hw.latched)) ?
+		*value = (hw.timeout == 2 || (hw.timeout != 1 && hw.read_pre)) ?
 			BIT(PMIC_FG_LATCHDATA_ST_SHIFT) : 0;
-	} else if (reg == PMIC_FG_CAR_15_00_ADDR) {
+	} else if (reg == (hw.ncar ? PMIC_FG_NCAR_15_00_ADDR : PMIC_FG_CAR_15_00_ADDR)) {
 		*value = hw.raw & 0xffff;
 	} else {
-		assert(reg == PMIC_FG_CAR_31_16_ADDR);
+		assert(reg == (hw.ncar ? PMIC_FG_NCAR_31_16_ADDR : PMIC_FG_CAR_31_16_ADDR));
 		*value = hw.raw >> 16;
 	}
 	return 0;
@@ -196,26 +206,90 @@ static void test_car_decode(void)
 	puts("PASS signed CAR decode, rounding, calibration and bounds");
 }
 
+/* The eight transfers are PRE=1, poll, low, high, CLEAR=1, PRE=0,
+ * poll, CLEAR=0. A bus error may be reported before or after a write.
+ */
+static void inject_fault(int i, bool apply_on_error)
+{
+	hw.apply_on_error = apply_on_error;
+	if (i <= 8)
+		hw.fail = i;
+	else
+		hw.timeout = i - 8;
+}
+
+static void check_fault(int i)
+{
+	bool dropped = !hw.apply_on_error && (i == 1 || i == 5 || i == 6 || i == 8);
+
+	assert(hw.pre == 1 && hw.releases == 1 && hw.clears == 1);
+	assert(hw.writes_applied == (dropped ? 3 : 4));
+	assert(hw.read_pre == (dropped && i == 6));
+	assert(hw.clear == (dropped && i == 8));
+	assert(i <= 8 || hw.polls == 1001);
+	hw.timeout = hw.fail = 0;
+}
+
+static void test_read_fault(int i, bool apply_on_error)
+{
+	int out = 777;
+
+	setup(-1212);
+	inject_fault(i, apply_on_error);
+	assert(coulomb_get(&gauge, NULL, &out) == (i <= 8 ? -EIO : -ETIMEDOUT));
+	assert(out == 777);
+	check_fault(i);
+	/* Retry with a new reading, keeping both control bits as left by
+	 * cleanup. The mock models normal polling after the injected fault.
+	 */
+	set_car(-1240);
+	assert(!coulomb_get(&gauge, NULL, &out) && out == -1240);
+	assert(!hw.read_pre && !hw.clear);
+
+	setup(-1212);
+	inject_fault(i, apply_on_error);
+	boot(&gm);
+	assert(!gm.j10_cycle_car_valid && !gm.bat_cycle_ncar && !gm.ops_lock);
+	check_fault(i);
+	sample(-1240, 0);
+	assert(!hw.read_pre && !hw.clear);
+
+	setup(-7807);
+	hw.ncar = true;
+	out = 88;
+	inject_fault(i, apply_on_error);
+	assert(j10_read_ncar(&gauge, &out) == -EAGAIN && out == 88);
+	check_fault(i);
+	set_car(-8039);
+	assert(!j10_read_ncar(&gauge, &out) && out == -8039);
+	assert(!hw.read_pre && !hw.clear);
+}
+
 static void test_io(void)
 {
-	for (int i = 1; i <= 10; i++) {
-		int out = 777;
+	const int writes[] = { 1, 5, 6, 8 };
 
-		setup(-1212);
-		if (i <= 8)
-			hw.fail = i;
-		else
-			hw.timeout = i - 8;
-		assert(coulomb_get(&gauge, NULL, &out) == (i <= 8 ? -EIO : -ETIMEDOUT));
-		assert(out == 777 && hw.pre == 1 && hw.releases == 1 && hw.clears == 1);
-		assert(!hw.latched && (i <= 8 || hw.polls == 1001));
-		hw.io = 0;
-		boot(&gm);
-		assert(!gm.j10_cycle_car_valid && !gm.bat_cycle_ncar && !gm.ops_lock);
-		hw.timeout = hw.fail = 0;
-		sample(-1212, 0);
-	}
-	puts("PASS eight regmap faults, two latch timeouts and recovery");
+	for (int i = 1; i <= 10; i++)
+		test_read_fault(i, false);
+	for (size_t i = 0; i < sizeof(writes) / sizeof(*writes); i++)
+		test_read_fault(writes[i], true);
+	puts("PASS CAR and NCAR read faults, dropped and applied writes, timeouts and retry");
+}
+
+static void test_ncar(void)
+{
+	int value;
+
+	setup(-7807);
+	hw.ncar = true;
+	assert(!j10_read_ncar(&gauge, &value) && value == -7807);
+	hw.raw = 1;
+	assert(j10_read_ncar(&gauge, &value) == -ERANGE && value == -7807);
+	hw.raw = 0;
+	assert(!j10_read_ncar(&gauge, &value) && !value);
+	hw.raw = UINT32_MAX;
+	assert(!j10_read_ncar(&gauge, &value) && !value);
+	puts("PASS hardware NCAR at 086a boot, invalid sign and both zero encodings");
 }
 
 static void test_warm_boot(void)
@@ -290,6 +364,7 @@ int main(void)
 {
 	test_car_decode();
 	test_io();
+	test_ncar();
 	test_warm_boot();
 	test_reset();
 	test_legacy();
