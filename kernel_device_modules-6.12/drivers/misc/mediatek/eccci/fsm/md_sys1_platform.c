@@ -552,6 +552,23 @@ static int j10_md_supplies(struct device *dev, bool restore)
 			ret = regulator_set_voltage(r->reg_ref, r->reg_vol0, r->reg_vol1);
 			if (ret)
 				return ret;
+
+			/*
+			 * MD firmware can change the selectors after boot. On
+			 * restart the regulator core skips our unchanged request,
+			 * so reapply the LK vote before MD1 power-on.
+			 */
+			if (md_cd_plat_val_ptr.md_first_power_on) {
+				int before = regulator_get_voltage(r->reg_ref);
+
+				ret = regulator_sync_voltage(r->reg_ref);
+				if (ret)
+					return dev_err_probe(dev, ret,
+							     "J10 sync %s failed\n", r->reg_name);
+				dev_info(dev, "J10 restart %s target=%lu uV, readback %d -> %d uV\n",
+					 r->reg_name, r->reg_vol0, before,
+					 regulator_get_voltage(r->reg_ref));
+			}
 		}
 	}
 	return 0;

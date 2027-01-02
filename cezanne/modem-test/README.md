@@ -4,7 +4,7 @@ Run these checks on Linux or WSL with Python 3.9 or later, a host C compiler
 and its UBSan runtime. The optional device tree check also uses `fdtget`
 from device-tree-compiler.
 
-Run all four C tests from the modules checkout.
+Run all five C tests from the modules checkout.
 
 ```sh
 python3 -B cezanne/modem-test/check.py
@@ -35,7 +35,9 @@ unnecessary.
 - The slots test in `check.py` checks the five MD flags read by J10
   `ccci_mdinit`, the byte count and the original output on other boards.
 - `check-power.py` exercises LK power retention, register write order and
-  four timeout paths with a mock regmap.
+  four timeout paths with a mock regmap. It also checks that MD1 restart
+  reapplies the four LK voltage requests after simulated firmware changes,
+  preserves the MT6885 order and propagates failures.
 - `check-start.py` exercises first boot, restart, missing interfaces, clock
   rollback, CCIF ring capacities, the unmapped CONSYS exception, start and
   stop errors and the generic start path.

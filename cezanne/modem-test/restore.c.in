@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise J10 regulator requests across first boot and MD-only resets. */
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+
+struct device;
+struct regulator {
+	int actual, vote, limit;
+};
+static struct { bool md_first_power_on; } md_cd_plat_val_ptr;
+static struct regulator rails[4];
+static unsigned int synced;
+static int fail_at = -1;
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define IS_ERR_OR_NULL(p) (!(p))
+#define PTR_ERR(p) (-ENODEV)
+#define dev_info(dev, ...) ((void)0)
+#define dev_err_probe(dev, err, ...) (err)
+
+static int regulator_get_voltage(struct regulator *r)
+{
+	return r->actual;
+}
+
+static int regulator_set_voltage(struct regulator *r, int min, int max)
+{
+	assert(min == max && max == r->limit);
+	/* Mirror regulator_set_voltage_unlocked's same-request fast path. */
+	if (r->vote != min)
+		r->actual = r->vote = min;
+	return 0;
+}
+
+static int regulator_sync_voltage(struct regulator *r)
+{
+	assert(synced < ARRAY_SIZE(rails) && r == &rails[synced]);
+	assert(r->vote == r->limit);
+	if ((int)synced++ == fail_at)
+		return -EIO;
+	r->actual = r->vote;
+	return 0;
+}
+
+/* DRIVER_CODE */
+
+int main(void)
+{
+	const char *names[] = { "md-vmodem", "md-vnr", "md-vsram", "md-vdigrf" };
+	const int lk[] = { 800000, 800000, 800000, 700000 };
+	const int low[] = { 600000, 600000, 750000, 650000 };
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(md_reg_table); i++) {
+		if (!strcmp(md_reg_table[i].reg_name, "md-vmdfe"))
+			continue;
+		assert(n < ARRAY_SIZE(rails));
+		assert(!strcmp(md_reg_table[i].reg_name, names[n]));
+		rails[n].actual = rails[n].limit = lk[n];
+		md_reg_table[i].reg_ref = &rails[n++];
+	}
+	assert(n == ARRAY_SIZE(rails));
+	assert(!j10_md_supplies(NULL, false));
+	assert(!j10_md_supplies(NULL, true));
+	assert(!synced);
+	md_cd_plat_val_ptr.md_first_power_on = true;
+	for (i = 0; i < n; i++) {
+		assert(rails[i].vote == lk[i]);
+		rails[i].actual = low[i];
+	}
+	assert(!j10_md_supplies(NULL, true));
+	for (i = 0; i < n; i++)
+		assert(rails[i].actual == lk[i]);
+	assert(synced == n);
+
+	for (fail_at = 0; fail_at < (int)n; fail_at++) {
+		synced = 0;
+		assert(j10_md_supplies(NULL, true) == -EIO);
+		assert(synced == (unsigned int)fail_at + 1);
+	}
+	puts("J10 regulator restore: LK values, restart order and sync errors PASS");
+	return 0;
+}

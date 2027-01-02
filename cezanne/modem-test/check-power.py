@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Check MD1 power sequencing with a mock regmap."""
 
-from common import ECCCI, ROOT, extract, options, run_test, source
+from common import ECCCI, ROOT, extract, function, options, run_test, source
 
 
 def main():
@@ -13,6 +13,11 @@ def main():
     code += extract(platform, "static int j10_md_check_power(",
                     "static int md_cd_power_off(struct ccci_modem *md, unsigned int timeout)")
     run_test("power", code, args)
+
+    rails = extract(platform, "struct ccci_md_regulator {",
+                    "static struct ccci_clk_node clk_table")
+    rails += function(platform, "static int j10_md_supplies(")
+    run_test("restore", rails, args)
 
 
 if __name__ == "__main__":
