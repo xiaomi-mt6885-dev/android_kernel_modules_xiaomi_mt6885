@@ -1,0 +1,211 @@
+--- gt9896.c
++++ gt9896.c
+@@ -11,6 +11,9 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/unaligned.h>
+ 
++#include "api.h"
++#include "modes.h"
++
+ #define MAX_CONTACTS 10
+ #define POINT_SIZE 8
+ #define REG_PID 0x4022
+@@ -19,8 +22,69 @@
+ struct cez_touch {
+ 	struct i2c_client *client;
+ 	struct input_dev *input;
++	struct j10_modes modes;
++	unsigned int fod_slots;
++	bool fod_down;
+ };
+ 
++/* No extra I2C owner. The same lock covers IRQ frames, commands and detach. */
++#define J10_BTN_INFO 0x152
++static DEFINE_MUTEX(feature_lock);
++static struct cez_touch *online;
++
++static int update_mode(void *ctx, const unsigned char *packet)
++{
++	struct cez_touch *ts = ctx;
++
++	return i2c_master_send(ts->client, packet, 7);
++}
++
++static void release_fod(struct cez_touch *ts)
++{
++	if (ts->fod_down) {
++		int slot;
++
++		for (slot = 0; slot < MAX_CONTACTS; slot++) {
++			if (!(ts->fod_slots & BIT(slot)))
++				continue;
++			input_mt_slot(ts->input, slot);
++			input_report_abs(ts->input, ABS_MT_WIDTH_MAJOR, 0);
++		}
++		ts->fod_slots = 0;
++		ts->fod_down = false;
++		input_report_key(ts->input, J10_BTN_INFO, 0);
++		input_sync(ts->input);
++	}
++}
++
++int j10_gt9896_feature(unsigned int cmd, int *words)
++{
++	struct cez_touch *ts;
++	int ret = -ENODEV;
++
++	mutex_lock(&feature_lock);
++	ts = online;
++	if (ts) {
++		ret = j10_mode_request(&ts->modes, cmd, words, update_mode, ts);
++		if (!ret && !j10_fod_enabled(ts->modes.value[J10_FOD]))
++			release_fod(ts);
++	}
++	mutex_unlock(&feature_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(j10_gt9896_feature);
++
++static void offline(void *data)
++{
++	mutex_lock(&feature_lock);
++	if (online == data) {
++		online->modes.value[J10_FOD] = -1;
++		release_fod(online);
++		online = NULL;
++	}
++	mutex_unlock(&feature_lock);
++}
++
+ static int ts_read(struct i2c_client *c, u16 reg, u8 *data, u16 len)
+ {
+ 	u8 addr[] = { reg >> 8, reg };
+@@ -50,7 +114,7 @@
+ 	return sum == get_unaligned_be16(p);
+ }
+ 
+-static irqreturn_t ts_irq(int irq, void *arg)
++static irqreturn_t report_frame(int irq, void *arg)
+ {
+ 	struct cez_touch *ts = arg;
+ 	struct input_dev *in = ts->input;
+@@ -58,6 +122,8 @@
+ 	u8 report[11 + MAX_CONTACTS * POINT_SIZE];
+ 	int i, count, len;
+ 	unsigned int seen = 0;
++	bool fod;
++	u8 area;
+ 
+ 	if (ts_read(c, REG_EVENT, report, 19))
+ 		return IRQ_HANDLED;
+@@ -73,6 +139,9 @@
+ 		dev_warn_ratelimited(&c->dev, "invalid touch checksum, count=%d\n", count);
+ 		goto ack;
+ 	}
++	fod = j10_fod_down(ts->modes.value[J10_FOD], report[0], count);
++	/* Yellowstone stores the overlap byte after both coordinate checksum bytes. */
++	area = fod ? report[8 + len + 2] : 0;
+ 	for (i = 0; i < count; i++) {
+ 		u8 *p = report + 8 + i * POINT_SIZE;
+ 
+@@ -90,6 +159,12 @@
+ 		input_report_abs(in, ABS_MT_POSITION_X, get_unaligned_be16(p + 2));
+ 		input_report_abs(in, ABS_MT_POSITION_Y, get_unaligned_be16(p + 4));
+ 		input_report_abs(in, ABS_MT_TOUCH_MAJOR, min_t(u16, 255, get_unaligned_be16(p + 6)));
++		input_report_abs(in, ABS_MT_WIDTH_MAJOR, area);
++	}
++	ts->fod_slots = fod ? seen : 0;
++	if (ts->fod_down != fod) {
++		input_report_key(in, J10_BTN_INFO, fod);
++		ts->fod_down = fod;
+ 	}
+ 	input_mt_sync_frame(in);
+ 	input_sync(in);
+@@ -99,10 +174,20 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static irqreturn_t ts_irq(int irq, void *arg)
++{
++	irqreturn_t ret;
++
++	mutex_lock(&feature_lock);
++	ret = report_frame(irq, arg);
++	mutex_unlock(&feature_lock);
++	return ret;
++}
++
+ /* The J10 package contains a single Yellowstone register table.
+  * Inspect the running flash version; never erase or flash in probe.
+  */
+-static int check_files(struct i2c_client *c, const u8 *pid)
++static int check_files(struct i2c_client *c, const u8 *pid, bool *matched)
+ {
+ 	const struct firmware *cfg, *fw;
+ 	const u8 *p;
+@@ -134,9 +219,11 @@
+ 	if (fw->size != 96512 || get_unaligned_be32(p) != fw->size - 6 ||
+ 	    get_unaligned_be16(p + 4) != check || memcmp(p + 15, pid, 4))
+ 		ret = -EINVAL;
+-	else
++	else {
++		*matched = !memcmp(vid, p + 23, 4);
+ 		dev_info(&c->dev, "J10 verified, IC=%4ph file=%4ph match=%d\n",
+-			 vid, p + 23, !memcmp(vid, p + 23, 4));
++			 vid, p + 23, *matched);
++	}
+ 	release_firmware(fw);
+ 	return ret;
+ }
+@@ -154,6 +241,7 @@
+ 	struct input_dev *in;
+ 	struct regulator *avdd;
+ 	u8 pid[4];
++	bool matched = false;
+ 	int ret;
+ 
+ 	if (!of_machine_is_compatible("xiaomi,cezanne") || c->irq <= 0)
+@@ -188,7 +276,7 @@
+ 	dev_info(dev, "GT9896 PID=%4ph irq=%d\n", pid, c->irq);
+ 	if (memcmp(pid, "9896", 4))
+ 		return -ENODEV;
+-	ret = check_files(c, pid);
++	ret = check_files(c, pid, &matched);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Goodix wake/version\n");
+ 	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
+@@ -197,11 +285,14 @@
+ 		return -ENOMEM;
+ 	ts->client = c;
+ 	ts->input = in;
++	j10_defaults(&ts->modes);
+ 	in->name = "goodix_ts";
+ 	in->id.bustype = BUS_I2C;
+ 	input_set_abs_params(in, ABS_MT_POSITION_X, 0, 1079, 0, 0);
+ 	input_set_abs_params(in, ABS_MT_POSITION_Y, 0, 2399, 0, 0);
+ 	input_set_abs_params(in, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	input_set_abs_params(in, ABS_MT_WIDTH_MAJOR, 0, 256, 0, 0);
++	input_set_capability(in, EV_KEY, J10_BTN_INFO);
+ 	ret = input_mt_init_slots(in, MAX_CONTACTS, INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
+ 	if (ret)
+ 		return ret;
+@@ -211,8 +302,18 @@
+ 	ret = ts_ack(c);
+ 	if (ret)
+ 		return ret;
+-	return devm_request_threaded_irq(dev, c->irq, NULL, ts_irq,
++	ret = devm_request_threaded_irq(dev, c->irq, NULL, ts_irq,
+ 			IRQF_ONESHOT | IRQF_TRIGGER_FALLING, "cez-gt9896", ts);
++	if (ret)
++		return ret;
++	/* Publish only the verified J10 controller and firmware. */
++	if (!matched || c->addr != 0x5d || !of_device_is_compatible(of_root, "mediatek,mt6885"))
++		return 0;
++	mutex_lock(&feature_lock);
++	if (!online)
++		online = ts;
++	mutex_unlock(&feature_lock);
++	return devm_add_action_or_reset(dev, offline, ts);
+ }
+ 
+ static const struct of_device_id ids[] = {

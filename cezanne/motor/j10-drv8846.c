@@ -2,6 +2,7 @@
 /* Cezanne DRV8846, based on the 4.14 ti-drv8846 ABI and board routing. */
 #include <linux/compat.h>
 #include <linux/delay.h>
+#include <linux/device.h>
 #include <linux/gpio/consumer.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
@@ -26,6 +27,8 @@ struct motor {
 	struct kref ref;
 	struct mutex lock;
 	struct miscdevice misc;
+	struct class *diag_class;
+	struct device *diag;
 	struct pwm_device *pwm;
 	struct gpio_desc *sleep, *power, *dir;
 	struct delayed_work next;
@@ -36,6 +39,43 @@ struct motor {
 	int fault;
 	bool open, done, suspended, removed;
 };
+
+/* Stock sysfs paths, with no motion-triggering debug or tuning stores.
+ * The class has no dev_t. Only the existing misc device owns /dev/ti-drv8846.
+ */
+static ssize_t debug_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct motor *m = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&m->lock);
+	ret = m->removed ? -ENODEV :
+		sysfs_emit(buf, "period:%d, duration:%d\n",
+			   m->move.fast_ns, m->move.fast_ms);
+	mutex_unlock(&m->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(debug);
+
+static ssize_t tuning_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct motor *m = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&m->lock);
+	ret = m->removed ? -ENODEV :
+		sysfs_emit(buf, "period:%d, duration:%d, slow_period = %d, slow_duration = %d\n",
+			   m->move.fast_ns, m->move.fast_ms,
+			   m->move.slow_ns, m->move.slow_ms);
+	mutex_unlock(&m->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(tuning);
+
+static struct attribute *motor_attrs[] = {
+	&dev_attr_debug.attr, &dev_attr_tuning.attr, NULL,
+};
+ATTRIBUTE_GROUPS(motor);
 
 static void free_motor(struct kref *ref)
 {
@@ -133,8 +173,18 @@ static long motor_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case SET_AUTO(motor32):
 	case SET_MANUAL(motor64):
 	case SET_MANUAL(motor32):
-		if (copy_from_user(&move, ptr, sizeof(move)))
-			return -EFAULT;
+		/* Check the entire native or compat payload before any transition.
+		 * Only the five input fields can affect a request.
+		 */
+		if (_IOC_SIZE(cmd) == sizeof(b)) {
+			if (copy_from_user(&b, ptr, sizeof(b)))
+				return -EFAULT;
+			move = b.move;
+		} else {
+			if (copy_from_user(&a, ptr, sizeof(a)))
+				return -EFAULT;
+			move = a.move;
+		}
 		set = true;
 		break;
 	case GET_STATE(motor64):
@@ -276,11 +326,27 @@ static int motor_probe(struct platform_device *pdev)
 		.mode = 0600,
 		.parent = dev,
 	};
+	m->diag_class = class_create("drv8846");
+	if (IS_ERR(m->diag_class)) {
+		ret = PTR_ERR(m->diag_class);
+		goto free;
+	}
+	m->diag = device_create_with_groups(m->diag_class, NULL, 0, m,
+					    motor_groups, "ti-drv8846");
+	if (IS_ERR(m->diag)) {
+		ret = PTR_ERR(m->diag);
+		goto drop_class;
+	}
 	ret = misc_register(&m->misc);
 	if (ret)
-		goto free;
+		goto drop_diag;
 	platform_set_drvdata(pdev, m);
 	return 0;
+
+drop_diag:
+	device_unregister(m->diag);
+drop_class:
+	class_destroy(m->diag_class);
 free:
 	kref_put(&m->ref, free_motor);
 	return ret;
@@ -324,6 +390,8 @@ static void motor_remove(struct platform_device *pdev)
 	wake_up_interruptible(&m->wait);
 	mutex_unlock(&m->lock);
 	cancel_delayed_work_sync(&m->next);
+	device_unregister(m->diag);
+	class_destroy(m->diag_class);
 	kref_put(&m->ref, free_motor);
 }
 

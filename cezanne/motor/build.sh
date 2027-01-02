@@ -5,11 +5,13 @@ src=$(cd "$(dirname "$0")" && pwd)
 g=${GKI:-$HOME/cannon/gki-6.18.39}
 root=$(realpath "$src/../../..")
 j=$root/out/j10-069
-out=$(realpath -m "${MOTOR_OUT:-$j/all105/camera/motor}")
+out=$(realpath -m "${MOTOR_OUT:-$j/all106/periph-next}")
 dt=${MOTOR_DT:-$j/pd096/pack/merged.dtb}
 pwm=${PWM_SYMBOLS:-$j/all105/peripherals/build/Module.symvers}
 grep -q $'\tj10_pwm_burst\t' "$pwm"
 mkdir -p "$out"
+export TMPDIR="$out"
+bash "$src/test-abi.sh" "$out"
 for cc in gcc clang; do
     "$cc" -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -fno-sanitize-recover=all \
         -iquote "$root/stock/include/uapi/linux" "$src/test.c" -o "$out/test-$cc"
@@ -35,7 +37,7 @@ echo "J10 IR + DRV8846 DT checks PASS"
 export PATH="$g/toolchain/clang-r596125/bin:$PATH"
 cp "$src"/{j10-drv8846.c,travel.h} "$src/../peripherals/j10-pwm.h" "$out/"
 echo 'obj-m := j10-drv8846.o' > "$out/Kbuild"
-make -s -j2 -C "$g/common" O="$g/out-vendor" M="$out" ARCH=arm64 LLVM=1 KBUILD_EXTRA_SYMBOLS="$pwm" modules
+make -s -j2 -C "$g/common" O="$g/out-vendor" M="$out" ARCH=arm64 LLVM=1 W=1 KBUILD_EXTRA_SYMBOLS="$pwm" modules
 ko="$out/j10-drv8846.ko"
 llvm-strip --strip-debug "$ko"
 modprobe --dump-modversions "$ko" > "$ko.versions"
@@ -46,4 +48,5 @@ for sv in "$g/out-vendor/Module.symvers" "$g/dl/kernel_aarch64_Module.symvers"; 
          END {print FNR, "imports";exit bad+0}' <(cat "$sv" "$pwm") "$ko.versions"
 done
 modinfo -F vermagic "$ko"
-sha256sum "$ko"
+test -z "$(modinfo -F alias "$ko")"
+(cd "$out"; sha256sum j10-drv8846.ko > SHA256SUMS; sha256sum -c SHA256SUMS; cat SHA256SUMS)
