@@ -1,0 +1,96 @@
+--- mt6885-mt6359p.c
++++ mt6885-mt6359p.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/of_platform.h>
+ #include <linux/pm_runtime.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -1290,14 +1291,6 @@
+ 		.ignore_suspend = 1,
+ 		SND_SOC_DAILINK_REG(hostless_src_aaudio),
+ 	},
+-	/* BTCVSD */
+-#if IS_ENABLED(CONFIG_DEVICE_MODULES_SND_SOC_MTK_BTCVSD)
+-	{
+-		.name = "BTCVSD",
+-		.stream_name = "BTCVSD",
+-		SND_SOC_DAILINK_REG(btcvsd),
+-	},
+-#endif
+ 	/* VoW */
+ #if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT)
+ 	{
+@@ -1384,6 +1377,14 @@
+ 		SND_SOC_DAILINK_REG(dspbledl),
+ 	},
+ #endif
++	/* BTCVSD */
++#if IS_ENABLED(CONFIG_DEVICE_MODULES_SND_SOC_MTK_BTCVSD)
++	{
++		.name = "BTCVSD",
++		.stream_name = "BTCVSD",
++		SND_SOC_DAILINK_REG(btcvsd),
++	},
++#endif
+ };
+ 
+ static struct snd_soc_card mt6885_mt6359p_soc_card = {
+@@ -1516,6 +1517,27 @@
+ 	return ret;
+ }
+ 
++#if IS_ENABLED(CONFIG_DEVICE_MODULES_SND_SOC_MTK_BTCVSD)
++static bool mt6885_btcvsd_ready(void)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++	bool ready = false;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mtk-btcvsd-snd");
++	if (!np)
++		return false;
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (pdev) {
++		ready = !strcmp(dev_name(&pdev->dev), "18830000.mtk-btcvsd-snd") &&
++			snd_soc_lookup_component(&pdev->dev, "mtk-btcvsd-snd");
++		put_device(&pdev->dev);
++	}
++	return ready;
++}
++#endif
++
+ static int mt6885_mt6359p_dev_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card = &mt6885_mt6359p_soc_card;
+@@ -1525,6 +1547,13 @@
+ 
+ 	dev_info(&pdev->dev, "%s()\n", __func__);
+ 
++#if IS_ENABLED(CONFIG_DEVICE_MODULES_SND_SOC_MTK_BTCVSD)
++	/* ASoC fills COMP_DUMMY() only at registration. Keep its zero-length
++	 * arrays out of MTK's pre-registration speaker and I2S scans.
++	 */
++	card->num_links = ARRAY_SIZE(mt6885_mt6359p_dai_links) - 1;
++#endif
++
+ 	/* update speaker type */
+ 	ret = mtk_spk_update_info(card, pdev);
+ 	if (ret) {
+@@ -1579,6 +1608,13 @@
+ 
+ 	card->dev = &pdev->dev;
+ 
++#if IS_ENABLED(CONFIG_DEVICE_MODULES_SND_SOC_MTK_BTCVSD)
++	if (mt6885_btcvsd_ready())
++		card->num_links++;
++	else
++		dev_info(&pdev->dev, "BTCVSD unavailable, retaining original links\n");
++#endif
++
+ 	ret = devm_snd_soc_register_card(&pdev->dev, card);
+ 	if (ret)
+ 		dev_err(&pdev->dev, "%s snd_soc_register_card fail %d\n",

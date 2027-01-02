@@ -20,7 +20,9 @@ struct j10_mode {
 	unsigned char crop[32];
 };
 
+#ifndef J10_AUX
 #include "data.h"
+#endif
 
 #define J10_FEATURE	_IOWR('i', 15, struct j10_request)
 #define J10_GETINFO2	_IOWR('i', 65, struct j10_request)
@@ -32,7 +34,8 @@ struct j10_mode {
 #define J10_PERIOD	3130
 
 #ifndef DEVICE_TEST
-static int j10_query_mode(__u32 feature, void __user *buf, __u32 len)
+static int j10_query_mode(__u32 feature, void __user *buf, __u32 len,
+			  const struct j10_mode *modes, unsigned int count)
 {
 	const struct j10_mode *m;
 	__u64 args[3] = {};
@@ -55,10 +58,10 @@ static int j10_query_mode(__u32 feature, void __user *buf, __u32 len)
 	}
 	if (copy_from_user(args, buf, len))
 		return -EFAULT;
-	/* Only these nine modes actually exist on this board. */
-	if (args[0] >= ARRAY_SIZE(j10_modes))
+	/* Refuse unused scenario slots before indexing any crop data. */
+	if (args[0] >= count)
 		return -EOPNOTSUPP;
-	m = &j10_modes[args[0]];
+	m = &modes[args[0]];
 	switch (feature) {
 	case J10_CROP:
 		return copy_to_user(u64_to_user_ptr(args[1]), m->crop,
@@ -82,6 +85,7 @@ static int j10_query_mode(__u32 feature, void __user *buf, __u32 len)
 	return copy_to_user((__u64 __user *)buf + 1, &value, sizeof(value)) ? -EFAULT : 0;
 }
 
+#ifndef J10_AUX
 static int j10_query(unsigned int cmd, void __user *arg, unsigned int id)
 {
 	struct j10_request q;
@@ -117,7 +121,8 @@ static int j10_query(unsigned int cmd, void __user *arg, unsigned int id)
 			return -EINVAL;
 		return copy_to_user(payload, &info, sizeof(info)) ? -EFAULT : 0;
 	}
-	return j10_query_mode(q.feature, payload, len);
+	return j10_query_mode(q.feature, payload, len, j10_modes, ARRAY_SIZE(j10_modes));
 }
+#endif
 #endif
 #endif

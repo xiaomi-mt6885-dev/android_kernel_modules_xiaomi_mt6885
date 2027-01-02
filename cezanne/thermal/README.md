@@ -60,3 +60,36 @@ board zones read 46.0, 42.5 and 43.6 °C in that order. The junction read
 46 °C and conn_therm read 37.8 °C, consistent with the USB supply's
 connector_temp value of 378. The two boots were sampled at different
 times and loads.
+
+## MT6885 LVTS handoff
+
+The separate `j10-lvts.ko` observes already configured controllers. From
+the modules checkout, use an isolated output directory and a merged DT.
+
+```sh
+export LVTS_OUT=../out/j10-069/all105/pm/lvts
+bash cezanne/thermal/test-lvts.sh ../out/j10-069/pd096/pack/merged.dtb
+bash cezanne/thermal/build-lvts.sh
+```
+
+Keep the module out of automatic loading. Its probe samples hardware and
+requires a live, calibrated firmware handoff. It checks INFRA clock status
+and validates the controller ID, selection, scale, periodic sampling,
+pause bits, per-channel calibration and sample validity. These checks
+cannot hold the bus clock active or prove that data is fresh. Confirm clock
+ownership and firmware setup on hardware before relying on this path.
+
+The maximum temperature in each complete group is exposed in millidegrees
+Celsius under `/sys/class/thermal`. The names start with `j10-lvts-`.
+The CPU group uses eight sensors across TC1 to TC3. TC4 to TC7 supply
+APU, GPU, infra/camera and modem groups with two, two, two and three
+sensors respectively. An incomplete group is skipped during probe and
+a bad subsequent read returns an error. The module has no clock writes,
+calibration writes, IRQs, thermal trips, cooling policy or HAL changes.
+
+The host test takes the original conversion function and sensor layout
+from the 4.14 MT6885 thermal driver. It checks all 254 accepted calibration
+bytes against all 65536 raw codes, including sentinel and range handling.
+It simulates all 127 controller masks and checks missing calibration,
+gating and pause conditions. The live stock DT supplies a calibration
+example only. The module always requires the actual boot tag.

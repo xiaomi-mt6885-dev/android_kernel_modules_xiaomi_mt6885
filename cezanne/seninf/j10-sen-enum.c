@@ -5,7 +5,8 @@
  * and sample the three relevant registers in a finite, exclusive hardware transaction.
  * No MMIO is exposed to user space. No PHY access or sensor streaming.
  */
-#define pr_fmt(fmt) "j10-sen-enum: " fmt
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+#include <linux/capability.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/uaccess.h>
@@ -54,6 +55,10 @@ static int sen_open(struct inode *ino, struct file *file)
 	struct page *page;
 	int ret;
 
+#ifdef J10_IDLE
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+#endif
 	ret = nonseekable_open(ino, file);
 	if (ret)
 		return ret;
@@ -62,6 +67,14 @@ static int sen_open(struct inode *ino, struct file *file)
 		ret = faulted ? -EIO : -EBUSY;
 		goto out;
 	}
+#ifdef J10_IDLE
+	/* Keep MMIO, clocks and CAM ownership entirely out of boot. */
+	ret = sen_map(&hw, true);
+	if (!ret)
+		ret = preflight(&hw);
+	if (ret)
+		goto out;
+#endif
 	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!page) {
 		ret = -ENOMEM;
@@ -84,6 +97,12 @@ static int sen_open(struct inode *ino, struct file *file)
 	opened = true;
 	pr_info_ratelimited("idle MUX sampled, CAM off, opener=%s\n", current->comm);
 out:
+#ifdef J10_IDLE
+	if (!opened) {
+		sen_unmap(&hw);
+		memset(&hw, 0, sizeof(hw));
+	}
+#endif
 	mutex_unlock(&sen_mutex);
 	return ret;
 }
@@ -92,6 +111,10 @@ static int sen_release(struct inode *ino, struct file *file)
 {
 	mutex_lock(&sen_mutex);
 	put_page(file->private_data);
+#ifdef J10_IDLE
+	sen_unmap(&hw);
+	memset(&hw, 0, sizeof(hw));
+#endif
 	tg_held = false;
 	opened = false;
 	mutex_unlock(&sen_mutex);
@@ -173,13 +196,23 @@ static const struct file_operations sen_fops = {
 
 static struct miscdevice sen_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
+#ifdef J10_IDLE
+	.name = "j10-seninf",
+#else
 	.name = "seninf",
+#endif
 	.fops = &sen_fops,
 	.mode = 0600,
 };
 
 static int __init sen_init(void)
 {
+#ifdef J10_IDLE
+	if (!of_machine_is_compatible("xiaomi,cezanne") ||
+	    !of_machine_is_compatible("mediatek,mt6885") || PAGE_SIZE != 4096)
+		return -ENODEV;
+	return misc_register(&sen_misc);
+#else
 	int ret = sen_map(&hw, true);
 
 	if (!ret)
@@ -189,12 +222,15 @@ static int __init sen_init(void)
 	if (ret)
 		sen_unmap(&hw);
 	return ret;
+#endif
 }
 
 static void __exit sen_exit(void)
 {
 	misc_deregister(&sen_misc);
+#ifndef J10_IDLE
 	sen_unmap(&hw);
+#endif
 }
 
 module_init(sen_init);

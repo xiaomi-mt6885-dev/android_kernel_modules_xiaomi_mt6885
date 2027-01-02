@@ -1,0 +1,387 @@
+--- a/bt/include/btif/btmtk_btif.h
++++ b/bt/include/btif/btmtk_btif.h
+@@ -87,7 +87,8 @@
+ 
+ #undef SUPPORT_BT_THREAD
+ #define SUPPORT_BT_THREAD	(1)
+-#define SUPPORT_COREDUMP	(1)
++/* ConnV2 retains dump callbacks across teardown. Keep J10 on the FW log. */
++#define SUPPORT_COREDUMP	(0)
+ #define EMI_DUMP_LEN 128
+ 
+ #define DRIVER_CMD_CHECK	(1)
+--- a/bt/6885/btif/btmtk_btif_main.c
++++ b/bt/6885/btif/btmtk_btif_main.c
+@@ -5,6 +5,7 @@
+ 
+ 
+ #include <linux/kthread.h>
++#include <linux/sched/debug.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_address.h>
+ #include <linux/of.h>
+@@ -102,38 +103,58 @@
+  */
+ static int32_t bt_reg_init(void)
+ {
+-	int32_t ret = -1;
+-	struct device_node *node = NULL;
+-	struct consys_reg_base_addr *base_addr = NULL;
++	static const phys_addr_t regs[] = {
++		0x18000000, 0x18001000, 0x18050000, 0x18060000,
++		0x18800000, 0x18812000, 0x10001000,
++	};
++	struct device_node *node;
++	struct consys_reg_base_addr *base;
+ 	struct resource res;
+-	int32_t flag, i = 0;
++	int ret, i;
+ 
++	BUILD_BUG_ON(ARRAY_SIZE(regs) != CONSYS_BASE_ADDR_MAX);
++	if (!of_machine_is_compatible("xiaomi,cezanne"))
++		return -ENODEV;
++	/* ConnV2 can silently ignore registration when the DT excludes BT.
++	 * Refuse to expose stpbt without a BT worker for the callbacks.
++	 */
++	node = of_find_compatible_node(NULL, NULL, "mediatek,mt6885-consys");
++	if (!node)
++		return -ENODEV;
++	ret = of_property_match_string(node, "radio-support", "bt");
++	of_node_put(node);
++	if (ret < 0) {
++		BTMTK_ERR("J10 requires bt in CONSYS radio-support");
++		return -ENODEV;
++	}
+ 	node = of_find_compatible_node(NULL, NULL, "mediatek,bt");
+-	if (node) {
+-		for (i = 0; i < CONSYS_BASE_ADDR_MAX; i++) {
+-			base_addr = &bt_reg.reg_base_addr[i];
+-
+-			ret = of_address_to_resource(node, i, &res);
+-			if (ret) {
+-				BTMTK_ERR("Get Reg Index(%d) failed", i);
+-				return -1;
+-			}
+-
+-			base_addr->phy_addr = res.start;
+-			base_addr->vir_addr =
+-				(unsigned long) of_iomap(node, i);
+-			of_get_address(node, i, &(base_addr->size), &flag);
+-
+-			BTMTK_DBG("Get Index(%d) phy(0x%zx) baseAddr=(0x%zx) size=(0x%llx)",
+-				i, base_addr->phy_addr, base_addr->vir_addr,
+-				base_addr->size);
++	if (!node)
++		return -ENODEV;
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		base = &bt_reg.reg_base_addr[i];
++		ret = of_address_to_resource(node, i, &res);
++		if (ret || res.start != regs[i] || resource_size(&res) != 0x1000) {
++			ret = -EINVAL;
++			goto fail;
++		}
++		base->phy_addr = res.start;
++		base->size = resource_size(&res);
++		base->vir_addr = (unsigned long)of_iomap(node, i);
++		if (!base->vir_addr) {
++			ret = -ENOMEM;
++			goto fail;
+ 		}
+-
+-	} else {
+-		BTMTK_ERR("[%s] can't find CONSYS compatible node\n", __func__);
+-		return -1;
+ 	}
++	of_node_put(node);
+ 	return 0;
++fail:
++	while (i--) {
++		base = &bt_reg.reg_base_addr[i];
++		iounmap((void __iomem *)base->vir_addr);
++		base->vir_addr = 0;
++	}
++	of_node_put(node);
++	return ret;
+ }
+ 
+ /* bt_reg_deinit
+@@ -354,7 +375,7 @@
+ 	if (!g_btif_rxd_thread)
+ 		BTMTK_ERR("g_btif_rxd_thread == NULL");
+ 	else
+-		KERNEL_show_stack(g_btif_rxd_thread, NULL);
++		sched_show_task(g_btif_rxd_thread);
+ #endif
+ }
+ 
+@@ -599,7 +620,9 @@
+ {
+ 	u_int8_t is_1st_reset = 0;
+ 	uint8_t retry = 15;
+-	int32_t dump_property = 0; /* default = 0 */
++#if SUPPORT_COREDUMP
++	int32_t dump_property = 0;
++#endif
+ 	int32_t ret = 0;
+ 	struct btmtk_dev *bdev = hci_get_drvdata(g_sbdev->hdev);
+ 	struct btmtk_btif_dev *cif_dev = (struct btmtk_btif_dev *)g_sbdev->cif_dev;
+@@ -894,7 +917,10 @@
+ */
+ bool bt_pwrctrl_support(void)
+ {
+-	return TRUE;
++	/* J10 uses the original firmware limits. Its stock BT stack has no
++	 * dynamic low-battery TX adjustment service.
++	 */
++	return IS_REACHABLE(CONFIG_MTK_COMBO);
+ }
+ 
+ int bt_pwrctrl_level_change_cb(enum conn_pwr_event_type type, void *data)
+@@ -1669,6 +1695,9 @@
+  */
+ static int btmtk_cif_probe(struct platform_device *pdev)
+ {
++	int ret;
++	phys_addr_t emi_base;
++	unsigned int emi_size;
+ 	struct btmtk_btif_dev *cif_dev = NULL;
+ 
+ 	/* 1. allocate global context data */
+@@ -1676,13 +1705,22 @@
+ 	cif_dev = (struct btmtk_btif_dev *)g_sbdev->cif_dev;
+ 	cif_dev->pdev = pdev;
+ 	g_sbdev->chip_id = 0x6631;
+-	if (bt_reg_init()) {
+-		BTMTK_ERR("%s: Error allocating memory remap",__func__);
+-		return -1;
++	/* CONNINFRA publishes EMI at probe, independently of module loading. */
++	conninfra_get_phy_addr(&emi_base, &emi_size);
++	if (!emi_base || emi_size != 0x450000) {
++		BTMTK_ERR("J10 CONSYS EMI unavailable, size=%#x", emi_size);
++		return -ENODEV;
+ 	}
++	ret = bt_reg_init();
++	if (ret)
++		return ret;
+ 
+ 	/* 2. Init HCI device */
+-	btmtk_allocate_hci_device(g_sbdev, HCI_UART);
++	ret = btmtk_allocate_hci_device(g_sbdev, HCI_UART);
++	if (ret) {
++		bt_reg_deinit();
++		return ret;
++	}
+ #if (USE_DEVICE_NODE == 0)
+ 	SET_HCIDEV_DEV(g_sbdev->hdev, BTMTK_GET_DEV(cif_dev));
+ 	btmtk_register_hci_device(g_sbdev);
+@@ -1788,8 +1826,8 @@
+ 
+ #if (USE_DEVICE_NODE == 0)
+ 	btmtk_deregister_hci_device(g_sbdev);
+-	btmtk_free_hci_device(g_sbdev, HCI_UART);
+ #endif
++	btmtk_free_hci_device(g_sbdev, HCI_UART);
+ 
+ #if SUPPORT_COREDUMP
+ 	if (!cif_dev->coredump_handle)
+@@ -1841,7 +1879,7 @@
+ #if (USE_DEVICE_NODE == 1)
+ 	ret = btmtk_cif_probe(NULL);
+ 	if (ret)
+-		return -1;
++		return ret;
+ 	rx_queue_initialize();
+ #else
+ 	ret = platform_driver_register(&mtkbt_btif_driver);
+@@ -1868,8 +1906,13 @@
+ 		return -1;
+ #endif
+ 	ret = btmtk_irq_register();
+-	if (ret)
+-		return -1;
++	if (ret) {
++#if (USE_DEVICE_NODE == 1)
++		rx_queue_destroy();
++		btmtk_cif_remove(NULL);
++#endif
++		return ret;
++	}
+ 	btmtk_reset_init();
+ 
+ 	BTMTK_INFO("%s: Done", __func__);
+@@ -1890,13 +1933,14 @@
+ int btmtk_cif_deregister(void)
+ {
+ 	btmtk_wcn_btif_close();
++	btmtk_irq_deregister();
+ #if (USE_DEVICE_NODE == 1)
+ 	rx_queue_destroy();
++	btmtk_cif_remove(NULL);
+ #else
+ 	platform_driver_unregister(&mtkbt_btif_driver);
+ 	platform_device_unregister(mtkbt_btif_device);
+ #endif
+-	btmtk_irq_deregister();
+ 
+ 	return 0;
+ }
+--- a/bt/6885/btif/btmtk_mt66xx.c
++++ b/bt/6885/btif/btmtk_mt66xx.c
+@@ -33,7 +33,9 @@
+ #define WMT_CMD_HDR_LEN			(4)
+ 
+ #define EMI_BGFSYS_MCU_START    	0
+-#define EMI_BGFSYS_MCU_SIZE     	0x100000 /* 1024*1024 */
++#define EMI_BGFSYS_MCU_SIZE     	0x100000 /* nominal slot, includes crash log */
++#define J10_BT_DUMP_START       	0x33000
++#define J10_BT_DUMP_SIZE        	0x18000
+ #define EMI_BT_START            	(EMI_BGFSYS_MCU_START + EMI_BGFSYS_MCU_SIZE)
+ #define EMI_BT_SIZE             	0x129400 /* 1189*1024 */
+ #define EMI_DATETIME_LEN		16 // 14 bytes(ex: "20190821054545") + end of string
+@@ -436,7 +438,7 @@
+ 	uint16_t hw_ver = 0;
+ 	uint16_t sw_ver = 0;
+ 	uint32_t subsys_id = 0;
+-	uint32_t patch_emi_offset = 0;
++	uint32_t patch_emi_offset = 0, reserved = 0;
+ 	phys_addr_t emi_ap_phy_base;
+ 	uint8_t *remap_addr = NULL;
+ 
+@@ -489,29 +491,31 @@
+ 	patch_emi_offset = (p_patch_hdr->emi_addr[2] << 16) |
+ 		(p_patch_hdr->emi_addr[1] << 8);
+ 
+-	conninfra_get_phy_addr(&emi_ap_phy_base, NULL);
+-
+-	//if ((patch_emi_offset >= emi_start) &&
+-	//    (patch_emi_offset + patch_size < emi_start + emi_size)) {
+-		remap_addr = ioremap(emi_ap_phy_base + patch_emi_offset, patch_size);
+-
+-		if (remap_addr) {
+-			BTMTK_INFO("[Patch] emi_ap_phy_base[0x%llu], remap_addr[0x%08x]", emi_ap_phy_base, *remap_addr);
+-			BTMTK_INFO("[Patch] patch_emi_offset[0x%08x], patch_size[0x%08x]", patch_emi_offset, patch_size);
+-			memcpy_toio(remap_addr, p_buf, patch_size);
+-			iounmap(remap_addr);
+-		} else {
+-			BTMTK_ERR("ioremap fail!");
+-			ret = -EFAULT;
+-		}
+-	//} else {
+-	//	BTMTK_ERR("emi_start =0x%x size=0x%x", emi_start, emi_size);
+-	//	BTMTK_ERR("Patch overflow on EMI, offset=0x%x size=0x%x",
+-	//			  patch_emi_offset, patch_size);
+-	//	ret = -EINVAL;
+-	//}
++	conninfra_get_phy_addr(&emi_ap_phy_base, &reserved);
++	/* J10 has distinct MCU and BT areas within the shared CONSYS region. */
++	if (!emi_ap_phy_base || !patch_size || emi_start > reserved ||
++	    emi_size > reserved - emi_start || patch_emi_offset < emi_start ||
++	    patch_size > emi_size || patch_emi_offset - emi_start > emi_size - patch_size ||
++	    (emi_start == EMI_BGFSYS_MCU_START &&
++	     patch_emi_offset + patch_size > J10_BT_DUMP_START)) {
++		BTMTK_ERR("Invalid patch bounds offset=%#x size=%#x reserved=%#x",
++			  patch_emi_offset, patch_size, reserved);
++		ret = -EINVAL;
++		goto done;
++	}
++	remap_addr = ioremap(emi_ap_phy_base + patch_emi_offset, patch_size);
++	if (!remap_addr) {
++		ret = -EFAULT;
++		goto done;
++	}
++	memcpy_toio(remap_addr, p_buf, patch_size);
++	iounmap(remap_addr);
+ 
+ #if SUPPORT_COREDUMP
++	/* Only copy metadata into the MT6885 BTSYS crash log. */
++	if (fwdate_offset < J10_BT_DUMP_START ||
++	    fwdate_offset > J10_BT_DUMP_START + J10_BT_DUMP_SIZE - sizeof(p_patch_hdr->date_time))
++		goto done;
+ 	remap_addr = ioremap(emi_ap_phy_base + fwdate_offset, sizeof(p_patch_hdr->date_time));
+ 	if (remap_addr) {
+ 		memcpy_toio(remap_addr, p_patch_hdr->date_time, sizeof(p_patch_hdr->date_time));
+--- a/bt/6885/btif/btmtk_char_dev.c
++++ b/bt/6885/btif/btmtk_char_dev.c
+@@ -579,8 +579,10 @@
+ 	unregister_chrdev_region(dev, BT_devs);
+ 
+ alloc_error:
+-	main_driver_exit();
+-	return -1;
++	g_btif_dev.state_change_cb[0] = NULL;
++	g_btif_dev.state_change_cb[1] = NULL;
++	bt_wake_lock_deinit(&bt_wakelock);
++	return alloc_err ?: cdv_err ?: -ENODEV;
+ }
+ 
+ void BT_exit(void)
+--- a/bt/6885/btmtk_fw_log.c
++++ b/bt/6885/btmtk_fw_log.c
+@@ -104,8 +104,8 @@
+ 	//if (is_mt66xx(g_sbdev->chip_id)) {
+ 	if (bmain_info->hif_hook.log_init) {
+ 		bmain_info->hif_hook.log_init();
++		init_waitqueue_head(&BT_log_wq);
+ 		bmain_info->hif_hook.log_register_cb(fw_log_bt_event_cb);
+-		init_waitqueue_head(&BT_log_wq);
+ 		sema_init(&ioctl_mtx, 1);
+ 	} else {
+ 		spin_lock_init(&g_fwlog->fwlog_lock);
+@@ -153,7 +153,7 @@
+ 	return 0;
+ 
+ create_node_error:
+-	if (g_fwlog->pBTClass) {
++	if (!IS_ERR_OR_NULL(g_fwlog->pBTClass)) {
+ 		class_destroy(g_fwlog->pBTClass);
+ 		g_fwlog->pBTClass = NULL;
+ 	}
+@@ -166,6 +166,8 @@
+ 		unregister_chrdev_region(devIDfwlog, 1);
+ 
+ alloc_error:
++	if (bmain_info->hif_hook.log_deinit)
++		bmain_info->hif_hook.log_deinit();
+ 	kfree(g_fwlog);
+ 	g_fwlog = NULL;
+ 
+--- a/bt/6885/btmtk_main.c
++++ b/bt/6885/btmtk_main.c
+@@ -4138,7 +4138,7 @@
+ 
+ 	ret = btmtk_cif_register();
+ 	if (ret < 0) {
+-		BTMTK_ERR("*** USB registration failed(%d)! ***", ret);
++		BTMTK_ERR("BTIF registration failed (%d)", ret);
+ 		main_exit();
+ 		return ret;
+ 	}
+@@ -4146,14 +4146,23 @@
+ 	ret = btmtk_fops_initfwlog();
+ 	if (ret < 0) {
+ 		BTMTK_ERR("*** STPBTFWLOG registration failed(%d)! ***", ret);
+-		main_exit();
+-		return ret;
+-	}
+-
+-	if (main_info.hif_hook.init)
++		goto err_cif;
++	}
++
++	if (main_info.hif_hook.init) {
+ 		ret = main_info.hif_hook.init();
++		if (ret) {
++			btmtk_fops_exitfwlog();
++			goto err_cif;
++		}
++	}
+ 
+ 	BTMTK_INFO("%s: Done", __func__);
++	return ret;
++
++err_cif:
++	btmtk_cif_deregister();
++	main_exit();
+ 	return ret;
+ }
+ 

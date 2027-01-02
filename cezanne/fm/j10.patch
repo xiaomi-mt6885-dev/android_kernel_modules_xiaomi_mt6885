@@ -1,0 +1,1093 @@
+--- a/Kbuild
++++ b/Kbuild
+@@ -7,11 +7,6 @@
+ CFG_BUILD_CONNAC2 := true
+ 
+ include $(src)/Kbuild.include
+-# XAGA-PORT: Kbuild.include 里的 -I$(KO_CODE_PATH)/../../{inc,plat/inc} 假定
+-# src 是 Build/<chip>/ 子目录；本文件在 fmradio 根目录，需要补正确的本地路径。
+ ccflags-y += -I$(src)/inc -I$(src)/plat/inc
+-# XAGA-PORT: 同理，Kbuild.include 的 CONNINFRA_SRC_FOLDER 以 Build/<chip>/ 为基准；
+-# 根目录构建要指向 connectivity/conninfra 和 connectivity/common。
+-ccflags-y += -I$(src)/../conninfra/include
+-ccflags-y += -I$(src)/../common/common_main/include
+-ccflags-y += -I$(src)/../common/common_main/linux/include
++ccflags-y += -I$(src)/chips/mt6631/inc -I$(src)/chips/mt6635/inc
++ccflags-y += -I$(DEVICE_MODULES_PATH)/include
+--- a/inc/fm_utils.h
++++ b/inc/fm_utils.h
+@@ -16,7 +16,7 @@
+ 
+ #include <linux/version.h>
+ #include <linux/arm-smccc.h> /* for Kernel Native SMC API */
+-#include <linux/soc/mediatek/mtk_sip_svc_vendor.h> /* for SMC ID table */
++#include "mtk_sip_svc_vendor.h" /* for SMC ID table */
+ 
+ #if (KERNEL_VERSION(4, 9, 0) <= LINUX_VERSION_CODE)
+ #include <linux/device.h>
+--- a/inc/fm_interface.h
++++ b/inc/fm_interface.h
+@@ -274,8 +274,8 @@
+ extern signed int fm_rds_ops_unregister(struct fm_rds_interface *ri);
+ extern signed int fm_wcn_ops_register(void);
+ extern signed int fm_wcn_ops_unregister(void);
+-extern int fm_register_irq(struct platform_driver *drv, unsigned int irq_num);
+-extern int fm_register_plat(unsigned int host_id, unsigned int family_id,
++extern int fm_register_irq(struct device *dev, unsigned int irq_num);
++extern int fm_register_plat(struct device *dev, unsigned int host_id, unsigned int family_id,
+ 	unsigned int conn_id);
+ 
+ /*
+--- a/core/fm_main.c
++++ b/core/fm_main.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/mutex.h>
+ #include <linux/uaccess.h>
+ #include <linux/slab.h>
+ #include <linux/version.h>
+@@ -266,7 +267,7 @@
+ 	return 0;
+ }
+ 
+-signed int fm_wholechip_rst_cb(signed int sta)
++static signed int fm_wholechip_rst_cb(signed int sta)
+ {
+ 	struct fm *fm = g_fm_struct;
+ 
+@@ -2172,7 +2173,7 @@
+ }
+ #endif
+ 
+-void fm_subsys_reset_work_func(struct work_struct *work)
++static void fm_subsys_reset_work_func(struct work_struct *work)
+ {
+ 	if (FM_LOCK(fm_ops_lock))
+ 		return;
+@@ -2257,7 +2258,7 @@
+ 	}
+ }
+ 
+-void fm_pwroff_work_func(struct work_struct *work)
++static void fm_pwroff_work_func(struct work_struct *work)
+ {
+ 	fm_powerdown(g_fm_struct, 0);
+ }
+@@ -2350,6 +2351,8 @@
+ 	/* this wake_lock is used by legacy project */
+ 	if (fm_low_ops.bi.hwinfo_get) {
+ 		ret = fm_low_ops.bi.hwinfo_get(&hwinfo);
++		if (ret)
++			return ret;
+ 		if (hwinfo.chip_id < FM_CHIP_CAN_SUSPEND) {
+ 			fm_wake_lock = fm_wakelock_create("fm_wakelock");
+ 			if (!fm_wake_lock) {
+@@ -2388,23 +2391,37 @@
+ 	return 0;
+ }
+ 
++static signed int fm_ops_unregister(struct fm_lowlevel_ops *ops);
++static DEFINE_MUTEX(fm_register_lock);
++static bool fm_ops_ready;
++
+ signed int fm_ops_register(void)
+ {
+-	signed int ret = 0;
+-
+-	if (fm_wcn_ops.ei.low_ops_register)
+-		goto end;
++	int ret = 0;
+ 
++	/* Only first open can read vendor configuration. Install the reset
++	 * callback last, after all resources referenced by it are live.
++	 */
++	mutex_lock(&fm_register_lock);
++	if (fm_ops_ready)
++		goto out;
+ 	ret = __fm_ops_register(&fm_low_ops);
+-	if (ret != 0)
+-		goto end;
+-
+-	ret = fm_cust_config_setting();
+-	if (ret != 0)
+-		goto end;
+-
+-	WCN_DBG(FM_NTC | MAIN, "fm ops registered\n");
+-end:
++	if (!ret)
++		ret = fm_cust_config_setting();
++	if (!ret)
++		ret = fm_wcn_ops.ei.wmt_msgcb_reg(fm_wholechip_rst_cb);
++	if (ret) {
++		if (fm_wcn_ops.ei.low_ops_unregister)
++			fm_ops_unregister(&fm_low_ops);
++		if (fm_wake_lock) {
++			fm_wakelock_destroy(fm_wake_lock);
++			fm_wake_lock = NULL;
++		}
++	} else {
++		fm_ops_ready = true;
++	}
++out:
++	mutex_unlock(&fm_register_lock);
+ 	return ret;
+ }
+ 
+@@ -2688,7 +2705,7 @@
+ 
+ 	fm_timer_sys->stop(fm_timer_sys);
+ #if (FM_INVALID_CHAN_NOISE_REDUCING)
+-	fm_cqi_check_timer_func->stop(fm_cqi_check_timer);
++	fm_cqi_check_timer->stop(fm_cqi_check_timer);
+ #endif
+ 
+ 	if (!fm) {
+@@ -2738,15 +2755,12 @@
+ 			fm->pwroff_wk = NULL;
+ 	}
+ 
+-	if (fm->pstRDSData) {
++	if (fm->fm_tx_desense_wifi_work)
++		fm_work_put(fm->fm_tx_desense_wifi_work);
++	if (fm->fm_tx_power_ctrl_work)
++		fm_work_put(fm->fm_tx_power_ctrl_work);
++	if (fm->pstRDSData)
+ 		fm_free(fm->pstRDSData);
+-		fm->pstRDSData = NULL;
+-	}
+-
+-	if (fm->pstRDSData) {
+-		fm_free(fm->pstRDSData);
+-		fm->pstRDSData = NULL;
+-	}
+ 
+ 	fm_flag_event_put(fm->rds_event);
+ 
+@@ -2760,131 +2774,69 @@
+ 	return ret;
+ }
+ 
++static struct fm_lock ** const env_locks[] = {
++	&fm_ops_lock, &fm_read_lock, &fm_rds_cnt, &fm_rxtx_lock,
++	&fm_rtc_mutex, &fm_wcn_ops.tx_lock, &fm_wcn_ops.own_lock,
++};
++
+ signed int fm_env_setup(void)
+ {
+-	signed int ret = 0;
+-
+-	WCN_DBG(FM_NTC | MAIN, "%s\n", __func__);
+-
+-	fm_ops_lock = fm_lock_create("ops_lock");
+-	if (!fm_ops_lock)
+-		return -1;
+-
+-	fm_read_lock = fm_lock_create("rds_read");
+-	if (!fm_read_lock)
+-		return -1;
+-
+-	fm_rds_cnt = fm_lock_create("rds_cnt");
+-	if (!fm_rds_cnt)
+-		return -1;
+-
+-	fm_rxtx_lock = fm_lock_create("rxtx_lock");
+-	if (!fm_rxtx_lock)
+-		return -1;
+-
+-	fm_rtc_mutex = fm_lock_create("rtc_lock");
+-	if (!fm_rxtx_lock)
+-		return -1;
+-
+-	fm_wcn_ops.tx_lock = fm_lock_create("tx_lock");
+-	if (!fm_wcn_ops.tx_lock)
+-		return -1;
+-
+-	fm_wcn_ops.own_lock = fm_lock_create("own_lock");
+-	if (!fm_wcn_ops.own_lock)
+-		return -1;
+-
+-	fm_lock_get(fm_ops_lock);
+-	fm_lock_get(fm_read_lock);
+-	fm_lock_get(fm_rds_cnt);
+-	fm_lock_get(fm_rxtx_lock);
+-	fm_lock_get(fm_rtc_mutex);
+-	fm_lock_get(fm_wcn_ops.tx_lock);
+-	fm_lock_get(fm_wcn_ops.own_lock);
+-	WCN_DBG(FM_NTC | MAIN, "fm locks created\n");
+-
++	static const char * const names[] = {
++		"ops_lock", "rds_read", "rds_cnt", "rxtx_lock",
++		"rtc_lock", "tx_lock", "own_lock",
++	};
++	unsigned int i;
++	int ret = -ENOMEM;
++
++	static_assert(ARRAY_SIZE(names) == ARRAY_SIZE(env_locks));
++	for (i = 0; i < ARRAY_SIZE(names); ++i) {
++		*env_locks[i] = fm_lock_create(names[i]);
++		if (!*env_locks[i])
++			goto failed;
++		fm_lock_get(*env_locks[i]);
++	}
+ 	fm_timer_sys = fm_timer_create("fm_sys_timer");
+-
+ 	if (!fm_timer_sys)
+-		return -1;
+-
++		goto failed;
+ 	fm_timer_get(fm_timer_sys);
+-
+ #if (FM_INVALID_CHAN_NOISE_REDUCING)
+ 	fm_cqi_check_timer = fm_timer_create("fm_cqi_check_timer");
+ 	if (!fm_cqi_check_timer)
+-		return -1;
++		goto failed;
+ 	fm_timer_get(fm_cqi_check_timer);
+-	fm_cqi_check_timer->init(fm_cqi_check_timer, fm_cqi_check_timer_func, (unsigned long)g_fm_struct, 500, 0);
++	fm_cqi_check_timer->init(fm_cqi_check_timer, fm_cqi_check_timer_func,
++				 (unsigned long)g_fm_struct, 500, 0);
+ #endif
+-
+-	WCN_DBG(FM_NTC | MAIN, "fm timer created\n");
+-
+-	ret = fm_link_setup((void *)fm_wholechip_rst_cb);
+-
+-	if (ret) {
+-		WCN_DBG(FM_ERR | MAIN, "fm link setup Failed\n");
+-		return -1;
+-	}
+-
++	ret = fm_link_setup(NULL);
++	if (!ret)
++		return 0;
++failed:
++	fm_env_destroy();
+ 	return ret;
+ }
+ 
++/* Module init rollback only. No client callback has been registered yet. */
+ signed int fm_env_destroy(void)
+ {
+-	signed int ret = 0;
+-
+-	WCN_DBG(FM_NTC | MAIN, "%s\n", __func__);
++	unsigned int i;
+ 
+ 	fm_link_release();
+-
+-	ret = fm_ops_unregister(&fm_low_ops);
+-	if (ret)
+-		return ret;
+-
+-	WCN_DBG(FM_NTC | MAIN, "fm ops unregistered\n");
+-
+-	ret = fm_lock_put(fm_ops_lock);
+-	if (!ret)
+-		fm_ops_lock = NULL;
+-
+-	ret = fm_lock_put(fm_read_lock);
+-	if (!ret)
+-		fm_read_lock = NULL;
+-
+-	ret = fm_lock_put(fm_rds_cnt);
+-	if (!ret)
+-		fm_rds_cnt = NULL;
+-
+-	ret = fm_lock_put(fm_rxtx_lock);
+-	if (!ret)
+-		fm_rxtx_lock = NULL;
+-
+-	ret = fm_lock_put(fm_rtc_mutex);
+-	if (!ret)
+-		fm_rtc_mutex = NULL;
+-
+-	ret = fm_timer_put(fm_timer_sys);
+-	if (!ret)
+-		fm_timer_sys = NULL;
+-
+ #if (FM_INVALID_CHAN_NOISE_REDUCING)
+-	ret = fm_timer_put(fm_cqi_check_timer);
+-	if (!ret)
+-		fm_cqi_check_timer = NULL;
++	if (fm_cqi_check_timer)
++		fm_timer_put(fm_cqi_check_timer);
++	fm_cqi_check_timer = NULL;
+ #endif
+-
+-	ret = fm_lock_put(fm_wcn_ops.tx_lock);
+-	if (!ret)
+-		fm_wcn_ops.tx_lock = NULL;
+-	ret = fm_lock_put(fm_wcn_ops.own_lock);
+-	if (!ret)
+-		fm_wcn_ops.own_lock = NULL;
+-
+-	if (fm_wake_lock)
+-		fm_wakelock_destroy(fm_wake_lock);
+-
+-	return ret;
++	if (fm_timer_sys)
++		fm_timer_put(fm_timer_sys);
++	fm_timer_sys = NULL;
++	for (i = ARRAY_SIZE(env_locks); i > 0; --i) {
++		struct fm_lock **slot = env_locks[i - 1];
++
++		if (*slot)
++			fm_lock_put(*slot);
++		*slot = NULL;
++	}
++	return 0;
+ }
+ 
+ /*
+--- a/core/fm_module.c
++++ b/core/fm_module.c
+@@ -47,16 +47,6 @@
+ 
+ /* fm atomic counter */
+ atomic_t g_fm_ops_cnt = ATOMIC_INIT(0);
+-atomic_t g_fm_probe_cnt = ATOMIC_INIT(0);
+-
+-#define FM_INIT_BIT (0)
+-#define FM_DEINIT_BIT (1)
+-static unsigned long g_fm_module_flag;
+-
+-/* fm plat data structure */
+-const struct fm_plat_data *g_fm_plat_data;
+-
+-static struct platform_driver mt_fm_dev_drv;
+ 
+ /* proc file entry */
+ static struct proc_dir_entry *g_fm_proc;
+@@ -1287,6 +1277,8 @@
+ 	}
+ 
+ 	ret = fm_open(fm);
++	if (ret)
++		return ret;
+ 	filp->private_data = fm;
+ 	atomic_inc(&g_fm_ops_cnt);
+ 
+@@ -1459,6 +1451,7 @@
+ 
+ 	if (ret) {
+ 		WCN_DBG(FM_ALT | MAIN, "add dev_t failed\n");
++		unregister_chrdev_region(plat->dev_t, 1);
+ 		return ret;
+ 	}
+ #ifndef FM_DEV_STATIC_ALLOC
+@@ -1470,11 +1463,19 @@
+ 
+ 	if (IS_ERR(plat->cls)) {
+ 		ret = PTR_ERR(plat->cls);
++		cdev_del(&plat->cdev);
++		unregister_chrdev_region(plat->dev_t, 1);
+ 		WCN_DBG(FM_ALT | MAIN, "class_create err:%d\n", ret);
+ 		return ret;
+ 	}
+ 
+ 	plat->dev = device_create(plat->cls, NULL, plat->dev_t, NULL, FM_NAME);
++	if (IS_ERR(plat->dev)) {
++		ret = PTR_ERR(plat->dev);
++		class_destroy(plat->cls);
++		cdev_del(&plat->cdev);
++		unregister_chrdev_region(plat->dev_t, 1);
++	}
+ #endif
+ 
+ 	return ret;
+@@ -1507,38 +1508,20 @@
+ 
+ 	fm = fm_dev_init(0);
+ 
+-	if (!fm) {
+-		ret = -ENOMEM;
+-		goto ERR_EXIT;
+-	}
++	if (!fm)
++		return -ENOMEM;
+ 
+ 	ret = fm_cdev_setup(fm);
+-	if (ret)
+-		goto ERR_EXIT;
+-
+-	/* fm proc file create "/proc/fm" */
+-	g_fm_proc = proc_create(FM_PROC_FILE, 0444, NULL, &fm_proc_ops);
+-
+-	if (g_fm_proc == NULL) {
+-		WCN_DBG(FM_ALT | MAIN, "create_proc_entry failed\n");
+-		ret = -ENOMEM;
+-		goto ERR_EXIT;
+-	} else {
+-		WCN_DBG(FM_NTC | MAIN, "create_proc_entry success\n");
++	if (ret) {
++		fm_dev_destroy(fm);
++		return ret;
+ 	}
+ 
+ 	g_fm = fm;
++	g_fm_proc = proc_create(FM_PROC_FILE, 0444, NULL, &fm_proc_ops);
++	if (!g_fm_proc)
++		pr_warn("J10 FM: optional proc entry unavailable\n");
+ 	return 0;
+-
+-ERR_EXIT:
+-
+-	if (fm) {
+-		fm_cdev_destroy(fm);
+-		fm_dev_destroy(fm);
+-	}
+-
+-	remove_proc_entry(FM_PROC_FILE, NULL);
+-	return ret;
+ }
+ 
+ static signed int fm_mod_destroy(struct fm *fm)
+@@ -1551,120 +1534,39 @@
+ 	}
+ 
+ 	WCN_DBG(FM_NTC | MAIN, "%s\n", __func__);
+-	remove_proc_entry(FM_PROC_FILE, NULL);
++	proc_remove(g_fm_proc);
++	g_fm_proc = NULL;
+ 	fm_cdev_destroy(fm);
+ 	fm_dev_destroy(fm);
+ 
+ 	return ret;
+ }
+ 
+-static signed int fm_request_gpio(unsigned int pin)
+-{
+-	signed int ret = 0;
+-
+-	/* request gpio pin */
+-	ret = gpio_request(pin, "fmlna");
+-	if (ret == 0) {
+-		WCN_DBG(FM_NTC | MAIN, "request gpio pin %d ok\n", pin);
+-
+-		/* set gpio direction to output */
+-		gpio_direction_output(pin, 0);
+-	} else {
+-		if (ret == -EINVAL)
+-			WCN_DBG(FM_ERR | MAIN, "gpio pin %d is not valid\n", pin);
+-		else if (ret == -EBUSY)
+-			WCN_DBG(FM_ERR | MAIN, "gpio pin %d is busy\n", pin);
+-		else
+-			WCN_DBG(FM_ERR | MAIN, "gpio pin %d unknown error\n", pin);
+-	}
+-
+-	return ret;
+-}
+-
+-static signed int mt_fm_probe(struct platform_device *pdev)
++/* The J10 has one built-in ConnAC2 FM block, no discrete LNA GPIO. */
++static int mt_fm_probe(struct platform_device *pdev)
+ {
+-	signed int ret = 0;
+-#ifdef CONFIG_OF
+-	struct device *dev = NULL;
+-	struct device_node *node = NULL;
+-	signed int irq_num = 0, pin_ret = 0;
+-	unsigned int host_id = 0, family_id = 0, conn_id = 0;
+-#endif
+-
+-	WCN_DBG(FM_NTC | MAIN, "%s pdev:%p g_fm_probe_cnt:%d\n",
+-		__func__, pdev, atomic_read(&g_fm_probe_cnt));
+-	atomic_inc(&g_fm_probe_cnt);
+-
+-	if (pdev == NULL)
+-		return -1;
+-
+-#ifdef CONFIG_OF
+-	dev = &pdev->dev;
+-	if (dev->of_node) {
+-		WCN_DBG(FM_NTC | MAIN, "current compatible:%s",
+-				(char *) of_get_property(dev->of_node,
+-						"compatible", NULL));
+-
+-		/* get family id */
+-		ret = of_property_read_u32(dev->of_node, "family-id",
+-			&family_id);
+-		ret = of_property_read_u32(dev->of_node, "host-id",
+-			&host_id);
+-		ret = of_property_read_u32(dev->of_node, "conn-id",
+-			&conn_id);
+-
+-		/* get irq number */
+-		irq_num = irq_of_parse_and_map(dev->of_node, 0);
+-
+-#define __DUMP_STR__ \
+-	"family-id:0x%04x host_id:0x%04x conn_id:0x%04x irq_num:%d\n"
+-		WCN_DBG(FM_NTC | MAIN, __DUMP_STR__,
+-			family_id, host_id, conn_id, irq_num);
+-#undef __DUMP_STR__
+-
+-		ret = fm_register_irq(&mt_fm_dev_drv, irq_num);
+-		if (ret)
+-			return ret;
+-
+-		ret = fm_register_plat(host_id, family_id, conn_id);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	node = of_find_compatible_node(NULL, NULL, "mediatek,fmradio");
+-	if (!node)
+-		WCN_DBG(FM_NTC | MAIN, "FM-OF: no fm device node\n");
+-	else {
+-		pin_ret = of_get_named_gpio(node, "fm_lna_gpio", 0);
+-		if (pin_ret < 0)
+-			WCN_DBG(FM_NTC | MAIN,
+-				"FM-OF: cannot find pins. pin_ret: %d\n",
+-				pin_ret);
+-		else {
+-			g_fm_lna_pin_num = pin_ret;
+-			WCN_DBG(FM_NTC | MAIN,
+-				"FM-OF: FM LNA gpio pin number:%d.\n",
+-				g_fm_lna_pin_num);
+-
+-			pin_ret = fm_request_gpio(g_fm_lna_pin_num);
+-			if (pin_ret) {
+-				g_fm_lna_pin_num = FM_NO_LNA_PIN;
+-				WCN_DBG(FM_ERR | MAIN,
+-					"FM-OF: fm_request_gpio failed. pin_ret: %d\n",
+-					pin_ret);
+-			}
+-		}
+-	}
+-#endif
+-
+-	ret = fm_mod_init(0);
+-
+-	if (ret) {
+-		WCN_DBG(FM_ERR | MAIN, "fm mod init err\n");
+-		return -ENOMEM;
+-	}
+-
+-	return ret;
++	struct device *dev = &pdev->dev;
++	struct device_node *node = dev->of_node;
++	u32 family, host, conn;
++	int irq, ret;
++
++	if (!of_machine_is_compatible("xiaomi,cezanne") || !node ||
++	    of_property_read_u32(node, "family-id", &family) || family != 0x6885 ||
++	    of_property_read_u32(node, "host-id", &host) || host != 0x6885 ||
++	    of_property_read_u32(node, "conn-id", &conn) || conn != 0x2001)
++		return -ENODEV;
++	if (g_fm)
++		return -EBUSY;
++	irq = platform_get_irq(pdev, 0);
++	if (irq <= 0)
++		return irq ?: -EINVAL;
++	ret = fm_register_plat(dev, host, family, conn);
++	if (ret)
++		return ret;
++	ret = fm_register_irq(dev, irq);
++	if (ret)
++		return ret;
++	return fm_mod_init(0);
+ }
+ 
+ static void mt_fm_remove(struct platform_device *pdev)
+@@ -1675,7 +1577,7 @@
+ 	g_fm = NULL;
+ }
+ 
+-static struct platform_device *pr_fm_device;
++
+ 
+ #ifdef CONFIG_OF
+ const struct of_device_id fm_of_ids[] = {
+@@ -1688,110 +1590,36 @@
+ 
+ /* platform driver entry */
+ static struct platform_driver mt_fm_dev_drv = {
+-	.probe = mt_fm_probe,
++
+ 	.remove = mt_fm_remove,
+ 	.driver = {
+ 		.name = FM_NAME,
++		.suppress_bind_attrs = true,
+ 		.owner = THIS_MODULE,
+ 		.of_match_table = of_match_ptr(fm_of_ids),
+ 	}
+ };
+ 
+-static signed int mt_fm_init(void)
++static int __init mt_fm_init(void)
+ {
+-	signed int ret = 0;
+-
+-	WCN_DBG(FM_NTC | MAIN, "%s\n", __func__);
+-	if (test_bit(FM_DEINIT_BIT, &g_fm_module_flag)) {
+-		WCN_DBG(FM_NTC | MAIN, "%s\n",
+-			"mt_fm_exit does not finished yet\n");
+-		return -1;
+-	}
++	int ret;
+ 
++	if (!of_machine_is_compatible("xiaomi,cezanne"))
++		return -ENODEV;
+ 	ret = fm_env_setup();
+-	if (ret) {
+-		fm_env_destroy();
+-		return ret;
+-	}
+-
+-#ifndef FM_DTS_PROBE
+-	pr_fm_device = platform_device_alloc(FM_NAME, 0);
+-	if (!pr_fm_device) {
+-		WCN_DBG(FM_ERR | MAIN, "fm platform device alloc fail\n");
+-		return -ENOMEM;
+-	}
+-
+-	ret = platform_device_add(pr_fm_device);
+-	if (ret) {
+-		WCN_DBG(FM_ERR | MAIN, "fm platform device add failed(%d)\n", ret);
+-		platform_device_put(pr_fm_device);
++	if (ret)
+ 		return ret;
+-	}
+-#endif
+-
+-	/* register fm driver to platform bus */
+-	ret = platform_driver_register(&mt_fm_dev_drv);
+-
++	ret = platform_driver_probe(&mt_fm_dev_drv, mt_fm_probe);
+ 	if (ret) {
+-		WCN_DBG(FM_ERR | MAIN, "fm platform driver register fail(%d)\n", ret);
+-		platform_device_unregister(pr_fm_device);
+-		return ret;
+-	}
+-
+-	WCN_DBG(FM_NTC | MAIN, "6. fm platform driver registered\n");
+-
+-	set_bit(FM_INIT_BIT, &g_fm_module_flag);
+-	WCN_DBG(FM_NTC | MAIN, "%s done\n", __func__);
+-
+-	return ret;
+-}
+-
+-static void mt_fm_exit(void)
+-{
+-	WCN_DBG(FM_NTC | MAIN, "%s\n", __func__);
+-	if (test_bit(FM_INIT_BIT, &g_fm_module_flag)) {
+-		set_bit(FM_DEINIT_BIT, &g_fm_module_flag);
+-		if (g_fm_lna_pin_num != FM_NO_LNA_PIN) {
+-			gpio_free(g_fm_lna_pin_num);
+-			WCN_DBG(FM_NTC | MAIN, "free gpio pin %d ok\n",
+-				g_fm_lna_pin_num);
+-		}
+-
+-		platform_driver_unregister(&mt_fm_dev_drv);
+-		platform_device_unregister(pr_fm_device);
+ 		fm_env_destroy();
+-		clear_bit(FM_DEINIT_BIT, &g_fm_module_flag);
+-		clear_bit(FM_INIT_BIT, &g_fm_module_flag);
+-		WCN_DBG(FM_NTC | MAIN, "%s done\n", __func__);
++		return ret;
+ 	}
+-}
+-
+-#ifdef MTK_WCN_REMOVE_KERNEL_MODULE
+-int mtk_wcn_fm_init(void)
+-{
+-	return mt_fm_init();
+-}
+-EXPORT_SYMBOL(mtk_wcn_fm_init);
+-
+-void mtk_wcn_fm_exit(void)
+-{
+-	mt_fm_exit();
+-}
+-EXPORT_SYMBOL(mtk_wcn_fm_exit);
+-#else
+-/* XAGA-PORT: Android init 把 modules.load 里任何一次 insmod 失败当成致命错误。
+- * 厂商 init 的失败分支（chrdev/class 冲突等）在 bring-up 阶段只记录，不让 insmod
+- * 返回错误；驱动内部仍会按自己的状态机决定 probe 是否继续。 */
+-static int __init mt_fm_init_xaga_safe(void)
+-{
+-	int __ret = mt_fm_init();
+-	if (__ret)
+-		pr_err("%s: init returned %d, kept loaded for bring-up\n", __func__, __ret);
+ 	return 0;
+ }
+-module_init(mt_fm_init_xaga_safe);
+-module_exit(mt_fm_exit);
+-#endif
++
++/* ConnV2 keeps client callbacks for the lifetime of this boot. */
++module_init(mt_fm_init);
++MODULE_DEVICE_TABLE(of, fm_of_ids);
+ EXPORT_SYMBOL(g_dbg_level);
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("MediaTek FM Driver");
+--- a/core/fm_config.c
++++ b/core/fm_config.c
+@@ -170,7 +170,7 @@
+ 	return end - *start;
+ }
+ 
+-signed int check_path(signed char *str, signed int len)
++static signed int check_path(signed char *str, signed int len)
+ {
+ 	signed int i = 0;
+ 
+--- a/core/fm_link.c
++++ b/core/fm_link.c
+@@ -43,6 +43,7 @@
+ 	if (!link_event->ln_event) {
+ 		WCN_DBG(FM_ALT | LINK, "create mt6620_ln_event failed\n");
+ 		fm_free(link_event);
++		link_event = NULL;
+ 		return -1;
+ 	}
+ 
+@@ -64,19 +65,10 @@
+ 		goto failed;
+ 	}
+ 
+-	if (fm_wcn_ops.ei.wmt_msgcb_reg)
+-		fm_wcn_ops.ei.wmt_msgcb_reg(data);
+-
+ 	return 0;
+ 
+ failed:
+-	fm_trace_fifo_release(evt_fifo);
+-	fm_trace_fifo_release(cmd_fifo);
+-	if (link_event) {
+-		fm_flag_event_put(link_event->ln_event);
+-		fm_free(link_event);
+-	}
+-
++	fm_link_release();
+ 	return ret;
+ }
+ 
+@@ -85,9 +77,12 @@
+ 
+ 	fm_trace_fifo_release(evt_fifo);
+ 	fm_trace_fifo_release(cmd_fifo);
++	cmd_fifo = NULL;
++	evt_fifo = NULL;
+ 	if (link_event) {
+ 		fm_flag_event_put(link_event->ln_event);
+ 		fm_free(link_event);
++		link_event = NULL;
+ 	}
+ 	WCN_DBG(FM_NTC | LINK, "fm link release\n");
+ 	return 0;
+@@ -491,7 +486,7 @@
+ 	return 0;
+ }
+ 
+-signed int fm_trace_in(struct fm_trace_fifo_t *thiz, struct fm_trace_t *new_tra)
++static signed int fm_trace_in(struct fm_trace_fifo_t *thiz, struct fm_trace_t *new_tra)
+ {
+ 	if (new_tra == NULL) {
+ 		WCN_DBG(FM_ERR | LINK, "%s,invalid pointer\n", __func__);
+@@ -512,7 +507,7 @@
+ 	return 0;
+ }
+ 
+-signed int fm_trace_out(struct fm_trace_fifo_t *thiz, struct fm_trace_t *dst_tra)
++static signed int fm_trace_out(struct fm_trace_fifo_t *thiz, struct fm_trace_t *dst_tra)
+ {
+ 	if (thiz->len > 0) {
+ 		if (dst_tra) {
+@@ -529,12 +524,12 @@
+ 	return 0;
+ }
+ 
+-bool fm_trace_is_full(struct fm_trace_fifo_t *thiz)
++static bool fm_trace_is_full(struct fm_trace_fifo_t *thiz)
+ {
+ 	return (thiz->len == thiz->size) ? true : false;
+ }
+ 
+-bool fm_trace_is_empty(struct fm_trace_fifo_t *thiz)
++static bool fm_trace_is_empty(struct fm_trace_fifo_t *thiz)
+ {
+ 	return (thiz->len == 0) ? true : false;
+ }
+--- a/core/fm_patch.c
++++ b/core/fm_patch.c
+@@ -24,7 +24,7 @@
+ 
+ static struct fm_file_read_data g_file_read_data;
+ 
+-int file_read_thread(void *arg)
++static int file_read_thread(void *arg)
+ {
+ 	struct fm_file_read_data *data = (struct fm_file_read_data *)arg;
+ 	const struct firmware *fw = NULL;
+--- a/core/fm_utils.c
++++ b/core/fm_utils.c
+@@ -67,7 +67,7 @@
+  * The function returns 0 if the @timeout elapsed, and the remaining
+  * jiffies if the condition evaluated to true before the timeout elapsed.
+  */
+-long fm_event_wait_timeout(struct fm_flag_event *thiz, unsigned int mask, long timeout)
++static long fm_event_wait_timeout(struct fm_flag_event *thiz, unsigned int mask, long timeout)
+ {
+ 	return wait_event_timeout(*((wait_queue_head_t *) (thiz->priv)), ((thiz->flag & mask) == mask), timeout * HZ);
+ }
+@@ -554,12 +554,9 @@
+ 		return -FM_EPARA;
+ 	}
+ 
++	if (thiz->flag & FM_TIMER_FLAG_INITED)
++		timer_shutdown_sync(thiz->priv);
+ 	thiz->flag = 0;
+-#if (KERNEL_VERSION(6, 15, 0) > LINUX_VERSION_CODE)
+-	del_timer(thiz->priv);
+-#else
+-	timer_delete(thiz->priv);
+-#endif
+ 	thiz->ref--;
+ 	if (thiz->ref == 0) {
+ 		fm_spin_lock_put(thiz->lock);
+@@ -760,7 +757,7 @@
+ #endif
+ }
+ 
+-signed int fm_fifo_in(struct fm_fifo *thiz, void *item)
++static signed int fm_fifo_in(struct fm_fifo *thiz, void *item)
+ {
+ 	if (item == NULL) {
+ 		WCN_DBG(FM_ERR | MAIN, "%s,invalid pointer\n", __func__);
+@@ -780,7 +777,7 @@
+ 	return 0;
+ }
+ 
+-signed int fm_fifo_out(struct fm_fifo *thiz, void *item)
++static signed int fm_fifo_out(struct fm_fifo *thiz, void *item)
+ {
+ 	if (thiz->len > 0) {
+ 		if (item) {
+@@ -797,27 +794,27 @@
+ 	return 0;
+ }
+ 
+-bool fm_fifo_is_full(struct fm_fifo *thiz)
++static bool fm_fifo_is_full(struct fm_fifo *thiz)
+ {
+ 	return (thiz->len == thiz->size) ? true : false;
+ }
+ 
+-bool fm_fifo_is_empty(struct fm_fifo *thiz)
++static bool fm_fifo_is_empty(struct fm_fifo *thiz)
+ {
+ 	return (thiz->len == 0) ? true : false;
+ }
+ 
+-signed int fm_fifo_get_total_len(struct fm_fifo *thiz)
++static signed int fm_fifo_get_total_len(struct fm_fifo *thiz)
+ {
+ 	return thiz->size;
+ }
+ 
+-signed int fm_fifo_get_valid_len(struct fm_fifo *thiz)
++static signed int fm_fifo_get_valid_len(struct fm_fifo *thiz)
+ {
+ 	return thiz->len;
+ }
+ 
+-signed int fm_fifo_reset(struct fm_fifo *thiz)
++static signed int fm_fifo_reset(struct fm_fifo *thiz)
+ {
+ 	fm_memset(thiz->obj.priv, 0, thiz->item_size * thiz->size);
+ 	thiz->in = 0;
+--- a/plat/conn_infra.c
++++ b/plat/conn_infra.c
+@@ -1354,7 +1354,7 @@
+ 		si->clr_own();
+ }
+ 
+-static int drv_do_ioremap(void)
++static int drv_do_ioremap(struct device *dev)
+ {
+ 	struct fm_spi_interface *interface = &fm_wcn_ops.si;
+ 	struct fm_wcn_reg_info *info = &interface->info;
+@@ -1362,12 +1362,11 @@
+ 
+ 	info->spi_phy_addr = ei->base_addr[CONN_RF_SPI_MST_REG];
+ 	info->spi_size = ei->base_size[CONN_RF_SPI_MST_REG];
+-	request_mem_region(info->spi_phy_addr, info->spi_size, "FM_SPI");
+-	info->spi_vir_addr = ioremap(
++	info->spi_vir_addr = devm_ioremap(dev,
+ 		info->spi_phy_addr, info->spi_size);
+ 	if (info->spi_vir_addr == NULL) {
+ 		WCN_DBG(FM_ERR | CHIP, "[FM_SPI] Cannot remap address.\n");
+-		return -1;
++		return -ENOMEM;
+ 	} else {
+ 		WCN_DBG(FM_NTC | CHIP, "[FM_SPI] 0x%llx:0x%08x\n",
+ 			(uint64_t)info->spi_phy_addr, info->spi_size);
+@@ -1375,12 +1374,11 @@
+ 
+ 	info->top_phy_addr = ei->base_addr[CONN_HOST_CSR_TOP];
+ 	info->top_size = ei->base_size[CONN_HOST_CSR_TOP];
+-	request_mem_region(info->top_phy_addr, info->top_size, "FM_TOP");
+-	info->top_vir_addr = ioremap(
++	info->top_vir_addr = devm_ioremap(dev,
+ 		info->top_phy_addr, info->top_size);
+ 	if (info->top_vir_addr == NULL) {
+ 		WCN_DBG(FM_ERR | CHIP, "[FM_TOP] Cannot remap address.\n");
+-		return -1;
++		return -ENOMEM;
+ 	} else {
+ 		WCN_DBG(FM_NTC | CHIP, "[FM_TOP] 0x%llx:0x%08x\n",
+ 			(uint64_t)info->top_phy_addr, info->top_size);
+@@ -1388,12 +1386,11 @@
+ 
+ 	info->mcu_phy_addr = ei->base_addr[MCU_CFG_CONSYS];
+ 	info->mcu_size = ei->base_size[MCU_CFG_CONSYS];
+-	request_mem_region(info->mcu_phy_addr, info->mcu_size, "FM_MCU");
+-	info->mcu_vir_addr = ioremap(
++	info->mcu_vir_addr = devm_ioremap(dev,
+ 		info->mcu_phy_addr, info->mcu_size);
+ 	if (info->mcu_vir_addr == NULL) {
+ 		WCN_DBG(FM_ERR | CHIP, "[FM_MCU] Cannot remap address.\n");
+-		return -1;
++		return -ENOMEM;
+ 	} else {
+ 		WCN_DBG(FM_NTC | CHIP, "[FM_MCU] 0x%llx:0x%08x\n",
+ 			(uint64_t)info->mcu_phy_addr, info->mcu_size);
+@@ -1425,29 +1422,6 @@
+ 	return 0;
+ }
+ 
+-static int drv_interface_uninit(void)
+-{
+-	struct fm_spi_interface *interface = &fm_wcn_ops.si;
+-	struct fm_wcn_reg_info *info = &interface->info;
+-
+-	if (info->spi_vir_addr) {
+-		iounmap(info->spi_vir_addr);
+-		release_mem_region(info->spi_phy_addr, info->spi_size);
+-	}
+-
+-	if (info->top_vir_addr) {
+-		iounmap(info->top_vir_addr);
+-		release_mem_region(info->top_phy_addr, info->top_size);
+-	}
+-
+-	if (info->mcu_vir_addr) {
+-		iounmap(info->mcu_vir_addr);
+-		release_mem_region(info->mcu_phy_addr, info->mcu_size);
+-	}
+-
+-	return 0;
+-}
+-
+ static int drv_get_hw_version(void)
+ {
+ 	return FM_CONNAC_2_1;
+@@ -1746,31 +1720,15 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-int fm_register_irq(struct platform_driver *drv, unsigned int irq_num)
++int fm_register_irq(struct device *dev, unsigned int irq_num)
+ {
+ 	struct fm_ext_interface *ei = &fm_wcn_ops.ei;
+-	int ret = 0;
+ 
+-	ei->drv = drv;
+ 	ei->irq_id = irq_num;
+-
+-	if (ei->irq_id != 0) {
+-		WCN_DBG(FM_NTC | CHIP, "%s irq_num(%d)\n",
+-			__func__, ei->irq_id);
+-		ret = request_irq(ei->irq_id, fm_isr, IRQF_SHARED,
+-					FM_NAME, drv);
+-		if (ret != 0)
+-			WCN_DBG(FM_ERR | CHIP, "request_irq ERROR(%d)\n",
+-			ret);
+-	} else {
+-		WCN_DBG(FM_ERR | CHIP, "%s invalid irq_num(%d)\n",
+-			__func__, ei->irq_id);
+-	}
+-
+-	return ret;
++	return devm_request_irq(dev, irq_num, fm_isr, IRQF_SHARED, FM_NAME, dev);
+ }
+ 
+-int fm_register_plat(unsigned int host_id, unsigned int family_id,
++int fm_register_plat(struct device *dev, unsigned int host_id, unsigned int family_id,
+ 	unsigned int conn_id)
+ {
+ 	struct fm_ext_interface *ei = &fm_wcn_ops.ei;
+@@ -1901,7 +1859,7 @@
+ 			return smc_drv_ops_overwrite();
+ 	}
+ 
+-	return drv_do_ioremap();
++	return drv_do_ioremap(dev);
+ }
+ 
+ static void register_drv_ops_init(void)
+@@ -1965,11 +1923,6 @@
+ 
+ static void register_drv_ops_uninit(void)
+ {
+-	struct fm_ext_interface *ei = &fm_wcn_ops.ei;
+-
+-	if (ei->irq_id)
+-		free_irq(ei->irq_id, ei->drv);
+-	drv_interface_uninit();
+ 	fm_memset(&fm_wcn_ops, 0, sizeof(struct fm_wcn_reg_ops));
+ }
+ 
+--- a/chips/mt6635/pub/mt6635_fm_rds.c
++++ b/chips/mt6635/pub/mt6635_fm_rds.c
+@@ -18,6 +18,7 @@
+ #include "fm_rds.h"
+ #include "mt6635_fm_reg.h"
+ #include "fm_cmd.h"
++#include "plat.h"
+ 
+ static bool bRDS_FirstIn; /* false */
+ static unsigned int gBLER_CHK_INTERVAL = 500;
+@@ -238,7 +239,7 @@
+ 	fm_memset(pstRDSData->PS_ON, 0x20, sizeof(pstRDSData->PS_ON));
+ }
+ 
+-bool mt6635_RDS_OnOff(struct rds_t *dst, bool bFlag)
++static bool mt6635_RDS_OnOff(struct rds_t *dst, bool bFlag)
+ {
+ 	signed int ret = 0;
+ 
+--- a/chips/connac2x/pub/connac2x_fm_lib.c
++++ b/chips/connac2x/pub/connac2x_fm_lib.c
+@@ -16,6 +16,7 @@
+ #include "fm_link.h"
+ #include "fm_config.h"
+ #include "fm_cmd.h"
++#include "plat.h"
+ 
+ #include "mt6635_fm_reg.h"
+ #include "mt6635_fm_lib.h"
+@@ -1806,6 +1807,8 @@
+ 	bi->set_search_th = connac2x_set_search_th;
+ 
+ 	cmd_buf_lock = fm_lock_create("31_cmd");
++	if (!cmd_buf_lock)
++		return -ENOMEM;
+ 	ret = fm_lock_get(cmd_buf_lock);
+ 
+ 	cmd_buf = fm_zalloc(TX_BUF_SIZE + 1);
+@@ -1836,7 +1839,9 @@
+ 		cmd_buf = NULL;
+ 	}
+ 
+-	ret = fm_lock_put(cmd_buf_lock);
++	if (cmd_buf_lock)
++		ret = fm_lock_put(cmd_buf_lock);
++	cmd_buf_lock = NULL;
+ 	fm_memset(bi, 0, sizeof(struct fm_basic_interface));
+ 
+ 	fm_cb_op = NULL;

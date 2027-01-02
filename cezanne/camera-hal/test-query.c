@@ -98,7 +98,11 @@ int main(void)
 
 	assert(J10_FEATURE == 0xc018690f && J10_GETINFO2 == 0xc0186941 && len == 48);
 #ifdef DEVICE_TEST
+#ifdef J10_IDLE
+	fd = open("/dev/j10-kd-camera", O_RDONLY | O_CLOEXEC);
+#else
 	fd = open("/dev/kd_camera_hw", O_RDONLY | O_CLOEXEC);
+#endif
 	if (fd < 0) {
 		perror("open kd_camera_hw");
 		return 1;

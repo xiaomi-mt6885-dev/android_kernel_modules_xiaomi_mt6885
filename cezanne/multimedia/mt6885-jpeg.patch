@@ -1,0 +1,190 @@
+--- a/mtk_jpeg_core.c
++++ b/mtk_jpeg_core.c
+@@ -7,9 +7,11 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/iommu.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+@@ -1101,7 +1103,7 @@
+ 	return ret;
+ }
+ 
+-static void mtk_jpeg_clk_on(struct mtk_jpeg_dev *jpeg)
++static int mtk_jpeg_clk_on(struct mtk_jpeg_dev *jpeg)
+ {
+ 	int ret;
+ 
+@@ -1109,6 +1111,7 @@
+ 				      jpeg->variant->clks);
+ 	if (ret)
+ 		dev_err(jpeg->dev, "Failed to open jpeg clk: %d\n", ret);
++	return ret;
+ }
+ 
+ static void mtk_jpeg_clk_off(struct mtk_jpeg_dev *jpeg)
+@@ -1296,6 +1299,111 @@
+ 	destroy_workqueue(data);
+ }
+ 
++/*
++ * MT6885 has two independent encoder nodes. Stock uses the first iommus
++ * specifier plus a four-entry port-id table and configures M4U manually.
++ * The DMA API needs all four ports and an actual runtime-PM supplier.
++ */
++static int mt6885_jpeg_init(struct platform_device *pdev, struct mtk_jpeg_dev *jpeg)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node, *larb_np;
++	struct mtk_jpeg_variant *variant;
++	struct platform_device *larb;
++	struct iommu_domain *domain;
++	struct resource *regs;
++	u32 larb_id, expected, ports[4];
++	int ret, i;
++
++	if (!of_device_is_compatible(of_root, "xiaomi,cezanne") ||
++	    !of_device_is_compatible(of_root, "mediatek,mt6885"))
++		return -ENODEV;
++
++	regs = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!regs || resource_size(regs) < SZ_4K)
++		return -EINVAL;
++	switch (regs->start) {
++	case 0x17030000:
++		expected = 7;
++		break;
++	case 0x17830000:
++		expected = 8;
++		break;
++	default:
++		return -ENODEV;
++	}
++	if (!dev->pm_domain || !of_property_present(np, "power-domains"))
++		return dev_err_probe(dev, -EPROBE_DEFER, "need VENC power domain\n");
++	domain = iommu_get_domain_for_dev(dev);
++	if (!domain || !iommu_is_dma_domain(domain))
++		return dev_err_probe(dev, -EPROBE_DEFER, "need M4U DMA domain\n");
++	if (of_count_phandle_with_args(np, "iommus", "#iommu-cells") != ARRAY_SIZE(ports) ||
++	    of_property_read_u32_array(np, "port-id", ports, ARRAY_SIZE(ports)))
++		return dev_err_probe(dev, -EINVAL, "need four JPEG ports\n");
++
++	larb_np = of_parse_phandle(np, "mediatek,larb", 0);
++	if (!larb_np)
++		return -EINVAL;
++	if (of_property_read_u32(larb_np, "mediatek,larb-id", &larb_id) ||
++	    larb_id != expected) {
++		of_node_put(larb_np);
++		return -EINVAL;
++	}
++	for (i = 0; i < ARRAY_SIZE(ports); i++) {
++		struct of_phandle_args spec;
++		struct device_node *link;
++		bool valid;
++		int j;
++
++		ret = of_parse_phandle_with_args(np, "iommus", "#iommu-cells", i, &spec);
++		if (ret) {
++			of_node_put(larb_np);
++			return ret;
++		}
++		valid = spec.args_count == 1 && spec.args[0] == ports[i] &&
++			ports[i] == (larb_id << 5) + 7 + i;
++		for (j = 0; (link = of_parse_phandle(spec.np, "mediatek,larbs", j)); j++) {
++			if (link == larb_np)
++				break;
++			of_node_put(link);
++		}
++		of_node_put(spec.np);
++		if (!link || !valid) {
++			of_node_put(link);
++			of_node_put(larb_np);
++			return dev_err_probe(dev, -EINVAL, "invalid M4U route %d\n", i);
++		}
++		of_node_put(link);
++	}
++	larb = of_find_device_by_node(larb_np);
++	of_node_put(larb_np);
++	if (!larb)
++		return -EPROBE_DEFER;
++	device_lock(&larb->dev);
++	if (!device_is_bound(&larb->dev) || !pm_runtime_enabled(&larb->dev))
++		ret = -EPROBE_DEFER;
++	else if (!device_link_add(dev, &larb->dev,
++				  DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER))
++		ret = -EINVAL;
++	else
++		ret = 0;
++	device_unlock(&larb->dev);
++	put_device(&larb->dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "SMI LARB%u unavailable\n", larb_id);
++
++	/* clk_bulk_get() writes into its array. Never share it across cores. */
++	variant = devm_kmemdup(dev, jpeg->variant, sizeof(*variant), GFP_KERNEL);
++	if (!variant)
++		return -ENOMEM;
++	variant->clks = devm_kmemdup(dev, variant->clks,
++				     sizeof(*variant->clks) * variant->num_clks, GFP_KERNEL);
++	if (!variant->clks)
++		return -ENOMEM;
++	jpeg->variant = variant;
++	return dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++}
++
+ static int mtk_jpeg_probe(struct platform_device *pdev)
+ {
+ 	struct mtk_jpeg_dev *jpeg;
+@@ -1311,6 +1419,11 @@
+ 	spin_lock_init(&jpeg->hw_lock);
+ 	jpeg->dev = &pdev->dev;
+ 	jpeg->variant = of_device_get_match_data(jpeg->dev);
++	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,jpgenc")) {
++		ret = mt6885_jpeg_init(pdev, jpeg);
++		if (ret)
++			return ret;
++	}
+ 
+ 	platform_set_drvdata(pdev, jpeg);
+ 
+@@ -1322,10 +1435,8 @@
+ 
+ 	if (!jpeg->variant->multi_core) {
+ 		ret = mtk_jpeg_single_core_init(pdev, jpeg);
+-		if (ret) {
+-			v4l2_err(&jpeg->v4l2_dev, "mtk_jpeg_single_core_init failed.");
+-			return -EINVAL;
+-		}
++		if (ret)
++			return ret;
+ 	} else {
+ 		init_waitqueue_head(&jpeg->hw_wq);
+ 
+@@ -1429,9 +1540,7 @@
+ {
+ 	struct mtk_jpeg_dev *jpeg = dev_get_drvdata(dev);
+ 
+-	mtk_jpeg_clk_on(jpeg);
+-
+-	return 0;
++	return mtk_jpeg_clk_on(jpeg);
+ }
+ 
+ static __maybe_unused int mtk_jpeg_suspend(struct device *dev)
+@@ -1942,6 +2051,10 @@
+ 		.data = &mt8173_jpeg_drvdata,
+ 	},
+ 	{
++		.compatible = "mediatek,jpgenc",
++		.data = &mtk_jpeg_drvdata,
++	},
++	{
+ 		.compatible = "mediatek,mtk-jpgenc",
+ 		.data = &mtk_jpeg_drvdata,
+ 	},

@@ -1,0 +1,268 @@
+--- j10-fsa4480.c
++++ j10-fsa4480.c
+@@ -2,6 +2,7 @@
+ /* J10 register sequence from stock drivers/misc/fsa4480.c. */
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
++#include <linux/input.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+@@ -21,18 +22,38 @@
+ 	struct device *dev;
+ 	struct regmap *map;
+ 	struct typec_mux_dev *mux;
++	struct device_node *connector;
++	struct property *mux_ref;
++	struct input_dev *input;
+ 	struct pinctrl *pins;
+ 	struct pinctrl_state *uart_on, *uart_off;
+ 	struct mutex lock;
+ 	struct delayed_work detect;
+-	bool audio, restore, stopped;
++	bool audio, restore, stopped, reported;
++	unsigned int retries;
+ };
+ 
++/* Stock mt6359 accdet.c sends one switch on insertion and clears both
++ * on removal. Never assert a microphone on the basis of a CC or FSA
++ * status bit. It requires the PMIC's powered AB measurement.
++ */
++static void report_output(struct j10_fsa *fsa, bool inserted)
++{
++	if (fsa->reported == inserted)
++		return;
++	input_report_switch(fsa->input, SW_HEADPHONE_INSERT, inserted);
++	if (!inserted)
++		input_report_switch(fsa->input, SW_MICROPHONE_INSERT, 0);
++	input_sync(fsa->input);
++	fsa->reported = inserted;
++}
++
+ static int restore_usb(struct j10_fsa *fsa)
+ {
+ 	int ret, err;
+ 
+ 	fsa->audio = false;
++	report_output(fsa, false);
+ 	cancel_delayed_work(&fsa->detect);
+ 	/* Attempt to release the lines even when jack detection failed. */
+ 	ret = regmap_write(fsa->map, FSA_FUNCTION, 0x48);
+@@ -46,6 +67,11 @@
+ 	if (!err)
+ 		err = pinctrl_select_state(fsa->pins, fsa->uart_on);
+ 	fsa->restore = ret || err;
++	if (fsa->restore && !fsa->stopped && fsa->retries < 3) {
++		fsa->retries++;
++		mod_delayed_work(system_freezable_wq, &fsa->detect,
++				 msecs_to_jiffies(50));
++	}
+ 	return ret ?: err;
+ }
+ 
+@@ -53,12 +79,17 @@
+ static void detect_jack(struct work_struct *work)
+ {
+ 	struct j10_fsa *fsa = container_of(to_delayed_work(work), struct j10_fsa, detect);
+-	unsigned int det, jack;
++	unsigned int det, jack, status;
+ 	int ret;
+ 
+ 	mutex_lock(&fsa->lock);
+-	if (!fsa->audio || fsa->stopped || delayed_work_pending(&fsa->detect))
++	if (fsa->stopped || delayed_work_pending(&fsa->detect))
+ 		goto out;
++	if (!fsa->audio) {
++		if (fsa->restore && restore_usb(fsa))
++			dev_err(fsa->dev, "failed to restore USB on retry %u\n", fsa->retries);
++		goto out;
++	}
+ 	ret = regmap_read(fsa->map, FSA_DETECTION, &det);
+ 	if (!ret)
+ 		ret = regmap_read(fsa->map, FSA_JACK, &jack);
+@@ -69,9 +100,20 @@
+ 			ret = regmap_set_bits(fsa->map, FSA_SETTINGS, BIT(1));
+ 		}
+ 	}
+-	if (ret)
+-		dev_err(fsa->dev, "jack readout failed %d, USB restore %d\n", ret,
+-			restore_usb(fsa));
++	/* Confirm the physical output route after switching, even when the
++	 * three-pole-specific correction was unnecessary.
++	 */
++	if (!ret)
++		ret = regmap_read(fsa->map, FSA_STATUS, &status);
++	if (!ret && (status & 0xf) != 0xa)
++		ret = -EIO;
++	if (ret) {
++		int restore = restore_usb(fsa);
++
++		dev_err(fsa->dev, "jack readout failed %d, USB restore %d\n", ret, restore);
++	} else {
++		report_output(fsa, true);
++	}
+ out:
+ 	mutex_unlock(&fsa->lock);
+ }
+@@ -82,10 +124,8 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&fsa->lock);
+-	if (fsa->stopped) {
+-		ret = -ENODEV;
++	if (fsa->stopped)
+ 		goto out;
+-	}
+ 	if (state->alt || state->mode != TYPEC_MODE_AUDIO) {
+ 		if (fsa->restore)
+ 			ret = restore_usb(fsa);
+@@ -93,6 +133,7 @@
+ 	}
+ 	if (fsa->audio)
+ 		goto out;
++	fsa->retries = 0;
+ 	ret = pinctrl_select_state(fsa->pins, fsa->uart_off);
+ 	if (ret)
+ 		goto out;
+@@ -108,10 +149,13 @@
+ 		goto out;
+ 	}
+ 	fsa->audio = true;
+-	mod_delayed_work(system_wq, &fsa->detect, msecs_to_jiffies(200));
++	mod_delayed_work(system_freezable_wq, &fsa->detect, msecs_to_jiffies(200));
+ out:
+ 	mutex_unlock(&fsa->lock);
+-	return ret;
++	/* A mux error must not abort TCPM's fixed sink state machine. */
++	if (ret)
++		dev_err(fsa->dev, "FSA route change failed: %d\n", ret);
++	return 0;
+ }
+ 
+ static ssize_t switch_mode_show(struct device *dev,
+@@ -140,6 +184,86 @@
+ };
+ ATTRIBUTE_GROUPS(j10_fsa);
+ 
++/*
++ * Bind the optional switch only after its I2C and pinctrl probes succeeded.
++ * A static connector-to-FSA graph would defer TCPM forever on a missing
++ * switch. fwnode_connection_find_matches() also accepts a direct reference.
++ * No CC, role, power or PDO property changes. Requires FSA before TCPM.
++ */
++static int publish_mux(struct j10_fsa *fsa)
++{
++	struct device_node *accdet, *tcpc, *connector;
++	struct i2c_client *port;
++	struct property *ref;
++	u32 phandle, target;
++	__be32 value;
++	int ret = -ENODEV;
++
++	accdet = of_find_node_by_path("/accdet");
++	if (!of_device_is_available(accdet) ||
++	    !of_device_is_compatible(accdet, "mediatek,pmic-accdet") ||
++	    of_property_read_u32(accdet, "fsa4480-i2c-handle", &target) ||
++	    of_property_read_u32(fsa->dev->of_node, "phandle", &phandle) ||
++	    !phandle || target != phandle) {
++		of_node_put(accdet);
++		return ret;
++	}
++	of_node_put(accdet);
++	tcpc = of_find_node_by_path("/i2c5@11F00000/usb_type_c@4e");
++	if (!of_device_is_available(tcpc))
++		goto put_tcpc;
++	port = of_find_i2c_device_by_node(tcpc);
++	if (!port) {
++		ret = -EPROBE_DEFER;
++		goto put_tcpc;
++	}
++	/* Don't race an in-progress probe or reconfigure a live port. */
++	ret = -EBUSY;
++	if (!device_trylock(&port->dev))
++		goto put_port;
++	if (device_is_bound(&port->dev))
++		goto unlock;
++	connector = of_get_child_by_name(tcpc, "connector");
++	if (!of_device_is_available(connector) ||
++	    !of_device_is_compatible(connector, "usb-c-connector") ||
++	    of_property_present(connector, "mode-switch"))
++		goto put_connector;
++	ret = -ENOMEM;
++	ref = kzalloc(sizeof(*ref), GFP_KERNEL);
++	if (!ref)
++		goto put_connector;
++	value = cpu_to_be32(phandle);
++	ref->name = kstrdup("mode-switch", GFP_KERNEL);
++	ref->value = kmemdup(&value, sizeof(value), GFP_KERNEL);
++	ref->length = sizeof(value);
++	if (!ref->name || !ref->value)
++		goto free_ref;
++#ifdef CONFIG_OF_DYNAMIC
++	of_property_set_flag(ref, OF_DYNAMIC);
++#endif
++	ret = of_add_property(connector, ref);
++	if (ret)
++		goto free_ref;
++	/* OF retains the property on deadprops even after removal. */
++	fsa->mux_ref = ref;
++	fsa->connector = connector;
++	goto unlock;
++
++free_ref:
++	kfree(ref->value);
++	kfree(ref->name);
++	kfree(ref);
++put_connector:
++	of_node_put(connector);
++unlock:
++	device_unlock(&port->dev);
++put_port:
++	put_device(&port->dev);
++put_tcpc:
++	of_node_put(tcpc);
++	return ret;
++}
++
+ static int j10_fsa_probe(struct i2c_client *client)
+ {
+ 	static const struct regmap_config cfg = {
+@@ -183,9 +307,28 @@
+ 	mutex_init(&fsa->lock);
+ 	INIT_DELAYED_WORK(&fsa->detect, detect_jack);
+ 	i2c_set_clientdata(client, fsa);
++	fsa->input = devm_input_allocate_device(dev);
++	if (!fsa->input)
++		return -ENOMEM;
++	fsa->input->name = "ACCDET";
++	fsa->input->id.bustype = BUS_HOST;
++	input_set_capability(fsa->input, EV_SW, SW_HEADPHONE_INSERT);
++	input_set_capability(fsa->input, EV_SW, SW_MICROPHONE_INSERT);
++	ret = input_register_device(fsa->input);
++	if (ret)
++		return ret;
++
+ 	desc.drvdata = fsa;
+ 	fsa->mux = typec_mux_register(dev, &desc);
+-	return PTR_ERR_OR_ZERO(fsa->mux);
++	if (IS_ERR(fsa->mux))
++		return PTR_ERR(fsa->mux);
++	ret = publish_mux(fsa);
++	if (ret) {
++		typec_mux_unregister(fsa->mux);
++		return dev_err_probe(dev, ret, "mux unavailable, load before TCPM\n");
++	}
++	dev_info(dev, "Type-C mux published, ACCDET output only\n");
++	return 0;
+ }
+ 
+ static void j10_fsa_stop(struct i2c_client *client)
+@@ -204,6 +347,8 @@
+ {
+ 	struct j10_fsa *fsa = i2c_get_clientdata(client);
+ 
++	of_remove_property(fsa->connector, fsa->mux_ref);
++	of_node_put(fsa->connector);
+ 	typec_mux_unregister(fsa->mux);
+ 	j10_fsa_stop(client);
+ }

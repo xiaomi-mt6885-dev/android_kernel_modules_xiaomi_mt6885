@@ -287,9 +287,12 @@ accumulator is separate from hardware NCAR and completed GM30 cycles.
 Build the [v4 images](../build-v4.md) with `J10_GM30_RESTORE=1` for this
 test. The default build has no import node. The 088 early loader could
 not search the vendor mount under enforcing SELinux. The 089 loader has
-no GM30 code. A separate KernelSU module runs once at boot completion
-on Cezanne 6.18 with an opted-in MT6359P kernel gauge. It skips 4.14
-and has no service, policy rules, partition overlays or property changes.
+no GM30 code. The v2 KernelSU module supports Cezanne 6.18 with an opted-in
+MT6359P kernel gauge. The boot hook waits up to 20 seconds for the
+record and import node. The service hook watches boot completion for
+up to 180 seconds and tries the same guarded hook 25 seconds later.
+Both skip a valid cycle count, disabled or removed modules and safe mode.
+They make no policy, partition overlay or property changes.
 
 Run from the modules root with a fresh ZIP path. The builder uses
 aarch64-linux-gnu-gcc with static libc, readelf and Python 3. Verification
@@ -321,8 +324,7 @@ PMIC already includes the partial discharge. Each full threshold of
 continuous negative NCAR adds one cycle to the saved baseline. A second
 import returns EALREADY. A known discontinuity invalidates the history
 for the boot, including a rollback observed on the first import. A
-transient register read failure leaves the history intact. The boot hook
-does not poll or retry. Disable or uninstall the module and reboot to
+transient register read failure leaves the history intact. Each invocation tries the importer at most once. Disable or uninstall the module and reboot to
 remove the import. The driver keeps the imported data in memory only.
 
 A saved record cannot prove the battery's lifetime history. In particular,

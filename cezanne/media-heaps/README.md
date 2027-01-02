@@ -9,9 +9,10 @@ then fails during Codec2 linear block allocation.
 For the tested KernelSU installation, build a separate optional module
 from this directory and install it with the manager.
 
-    zip -X /tmp/cezanne-media-heaps.zip module.prop post-fs-data.sh
+    bash test.sh
+    zip -X /tmp/cezanne-media-heaps.zip module.prop post-fs-data.sh boot-completed.sh
 
-During post-fs-data it checks the vendor device, kernel release, enforcing
+At post-fs-data and again at boot completion, v2 checks the vendor device, kernel release, enforcing
 mode, SELinux labels, sysfs device numbers and original 0600 root-owned
 nodes. Only the system UID and camera group receive read access. It leaves
 the two system heaps alone. The boot script adds no init service, remount,

@@ -5,7 +5,7 @@ import argparse
 import subprocess as sp
 
 
-def check(path, btif_only=False):
+def check(path, btif_only=False, *, bt_only=False):
     def get(node, key, typ="x"):
         return sp.check_output(["fdtget", "-t", typ, path, node, key], text=True).split()
 
@@ -53,7 +53,17 @@ def check(path, btif_only=False):
     expect(bt, "interrupts", 0, 376, 4, 0, 377, 4)
     if "flavor-bin" in require_enabled(bt):
         raise ValueError("Unexpected alternate firmware flavor")
-    require_enabled(con)
+    props = require_enabled(con)
+    if "mediatek,mt6885-consys" not in get(con, "compatible", "s"):
+        raise ValueError("Missing the MT6885 CONSYS device used by bt_reg_init")
+    # The 096 input tree has no radio list. Check the final tree after applying
+    # its overlay, when ConnV2 must see exactly one Bluetooth worker.
+    if bt_only:
+        if "radio-support" not in props:
+            raise ValueError("Missing CONSYS radio-support in the Bluetooth image")
+        # Check the terminating NUL too. Whitespace splitting can hide an
+        # extra empty entry or a name that the driver would not match.
+        expect(con, "radio-support", *b"bt\0", typ="bx")
     expect(con, "memory-region", *get(shared, "phandle"))
     expect(shared, "size", 0, 0x450000)
     expect(shared, "no-map")
@@ -61,12 +71,15 @@ def check(path, btif_only=False):
     expect(con, "pmic", *get(pmic, "phandle"))
     for name in ("vcn13", "vcn18", "vcn33_1_bt"):
         expect(con, name + "-supply", *get(pmic + "/mt6359regulator/ldo_" + name, "phandle"))
-    print("J10 BTIF, Bluetooth, PMIC, CONSYS and EMI bindings PASS")
+    print("J10 BTIF, Bluetooth, PMIC, CONSYS and EMI bindings PASS" +
+          (" (BT-only radio list)" if bt_only else ""))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--btif-only", action="store_true", help="Check only BTIF and its clocks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--btif-only", action="store_true", help="Check only BTIF and its clocks")
+    mode.add_argument("--bt-only", action="store_true", help="Require the final Bluetooth-only radio list")
     parser.add_argument("dtb")
     args = parser.parse_args()
-    check(args.dtb, args.btif_only)
+    check(args.dtb, args.btif_only, bt_only=args.bt_only)

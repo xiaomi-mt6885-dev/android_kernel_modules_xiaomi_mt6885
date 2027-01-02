@@ -50,3 +50,7 @@ failure with host stubs under UBSan.
 The phone on 4.14 exposes gpsdl0 and gpsdl1. The 6.18 module still needs
 a working ConnInfra provider and verified runtime memory access. Binding,
 interrupt delivery, power sequencing and satellite fixes remain untested.
+
+## J10 105 boot result
+
+The joint image in ../integrate loaded v010 and bound the GPS platform. The final boot assigned 1 MiB at 0xbfd00000, initialized four DMA buffers and exposed /dev/gpsdl0 and /dev/gpsdl1. This is a dynamic reservation. Do not hardcode this address. ConnInfra still attempts a different lowercase GPS path with emi-addr and emi-size. The B13/B14 modem status query lacks b13b14-status-addr. No position fix or modem status query has been verified.

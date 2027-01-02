@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 HERE = Path(__file__).resolve().parent
-MODES = {'module.prop': 0o644, 'customize.sh': 0o644, 'boot-completed.sh': 0o700,
+MODES = {'module.prop': 0o644, 'service.sh': 0o700, 'customize.sh': 0o644, 'boot-completed.sh': 0o700,
          'skip_mount': 0o644, 'gm30-restore': 0o700}
 
 

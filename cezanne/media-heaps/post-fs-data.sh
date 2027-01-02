@@ -3,6 +3,9 @@
 # The vendor ueventd configuration on J10 predates DMA-BUF heaps.
 # Apply only to the two unconfigured character devices after coldboot.
 set -eu
+mod="${0%/*}"
+[ ! -e "$mod/disable" ] && [ ! -e "$mod/remove" ] || exit 0
+[ "$(/system/bin/getprop persist.sys.safemode)" != 1 ] || exit 0
 [ "$(/system/bin/getprop ro.product.vendor.device)" = cezanne ] || exit 0
 case "$(/system/bin/uname -r)" in 6.18.*-android17-*) ;; *) exit 0 ;; esac
 [ "$(/system/bin/getenforce)" = Enforcing ] || exit 0

@@ -120,7 +120,11 @@ int main(void)
 	int fd;
 
 	CHECK(!access("/sys/module/j10_sen_enum", F_OK));
+#ifdef J10_IDLE
+	fd = open("/dev/j10-seninf", O_RDWR | O_CLOEXEC);
+#else
 	fd = open("/dev/seninf", O_RDWR | O_CLOEXEC);
+#endif
 	CHECK(fd >= 0);
 	CHECK(!ioctl(fd, SEN_RANGES, &r));
 	CHECK(!memcmp(&r, &sen_abi, sizeof(r)));

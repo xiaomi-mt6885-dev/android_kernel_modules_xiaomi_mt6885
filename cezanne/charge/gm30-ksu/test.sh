@@ -1,41 +1,72 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Run the boot hook with simulated getprop, uname, sysfs and importer.
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp"/{boot-completed.sh,gm30-restore,node,called}; rmdir "$tmp"' EXIT
-
-sed -e 's,/sys/class/power_supply/mtk-gauge/gm30_restore,./node,' \
-    -e 's,/system/bin/log,echo,' boot-completed.sh > "$tmp/boot-completed.sh"
+trap 'rm -rf -- "$tmp"' EXIT
+for h in service.sh boot-completed.sh; do
+    sed -e 's,/sys/class/power_supply,./psy,g' \
+        -e 's,/mnt/vendor/nvcfg/fg/old_fg_data,./record,g' \
+        -e 's,/system/bin/log,echo,g' -e 's,/system/bin/sh,/bin/sh,g' "$h" > "$tmp/$h"
+done
 cd "$tmp"
+mkdir -p psy/{battery,mtk-gauge}
 cat > gm30-restore <<'SH'
 #!/bin/sh
 echo called >> called
 echo "rc=$STATUS" >&2
+[ "$STATUS" = 0 ] && echo 362 > psy/battery/cycle_count
 exit "$STATUS"
 SH
-chmod 700 gm30-restore
+cat > getprop <<'SH'
+#!/bin/sh
+case "$1" in
+    ro.product.device) echo "$DEVICE" ;;
+    sys.boot_completed) cat boot ;;
+    persist.sys.safemode) echo "$SAFE" ;;
+esac
+SH
+echo -e '#!/bin/sh\necho "$KERNEL"' > uname
+cat > sleep <<'SH'
+#!/bin/sh
+echo "$1" >> slept
+case "$ACTION" in
+    ready) touch record ;;
+    boot) echo 1 > boot ;;
+    disable) touch disable ;;
+esac
+SH
+chmod 700 gm30-restore sleep getprop uname
+export PATH="$tmp:$PATH" DEVICE=cezanne KERNEL=6.18.39-android17 STATUS=0 SAFE=0 ACTION=
+hook=boot-completed.sh
 run() {
     local got=0 output
     : > called
-    output=$(DEVICE=$1 KERNEL=$2 STATUS=$3 sh -c '
-        getprop() { [ "$1" = ro.product.device ] && echo "$DEVICE"; }
-        uname() { [ "$1" = -r ] && echo "$KERNEL"; }
-        . ./boot-completed.sh
-    ' ./boot-completed.sh) || got=$?
-    [[ $got == "$3" && $(wc -l < called) == "$4" ]]
-    if [[ $4 == 1 ]]; then
-        [[ $output == "-t cezanne_gm30 rc=$3" ]]
-    else
-        [[ -z $output ]]
-    fi
+    : > slept
+    output=$(sh "./$hook") || got=$?
+    [[ $got == "$1" && $(wc -l < called) == "$2" && $(wc -l < slept) == "$3" ]]
+    if [[ $2 == 1 ]]; then [[ $output == "-t cezanne_gm30 rc=$1" ]]; fi
 }
-run cezanne 6.18.39-android17 0 0
-touch node
-run cannon 6.18.39-android17 0 0
-run cezanne 4.14.357-perf 0 0
-run cezanne 6.180.0 0 0
-run cezanne 6.18.39-android17 0 1
-run cezanne 6.18.39-android17 1 1
-echo 'PASS GM30 boot hook device, kernel, opt-in, single invocation and failure reporting'
+echo 1 > boot
+DEVICE=cannon run 0 0 0
+KERNEL=4.14.357-perf run 0 0 0
+KERNEL=6.180.0 run 0 0 0
+SAFE=1 run 0 0 0
+run 0 0 10
+touch psy/mtk-gauge/gm30_restore
+ACTION=disable run 0 0 1
+rm disable
+ACTION=ready run 0 1 1
+run 0 0 0
+echo 0 > psy/battery/cycle_count
+run 0 0 0
+rm psy/battery/cycle_count
+STATUS=1 run 1 1 0
+hook=service.sh
+echo 0 > boot
+run 0 0 90
+ACTION=boot run 0 1 2
+run 0 0 1
+touch remove
+run 0 0 0
+echo 'PASS GM30 boot gates, timeout, late mounts, service fallback, disabled state and single import'
