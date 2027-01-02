@@ -44,6 +44,8 @@ struct pinctrl { bool uart; };
 struct input_dev { unsigned int sync, mic_reset; bool hp; };
 
 static int step, fail_at;
+static unsigned int writes, pin_changes;
+static bool stuck_usb;
 static int fault(void)
 {
 	step++;
@@ -52,7 +54,13 @@ static int fault(void)
 static int regmap_write(struct regmap *m, int reg, unsigned int val)
 {
 	if (fault()) return -EIO;
+	writes++;
 	m->reg[reg] = val;
+	/* ACKed USB enable normally moves the switch. Allow an ACK without
+	 * a physical route change to exercise post-write verification.
+	 */
+	if (reg == 0x04 && val == 0x98 && !stuck_usb)
+		m->reg[0x06] = (m->reg[0x06] & 0xf0) | 0x5;
 	return 0;
 }
 static int regmap_read(struct regmap *m, int reg, unsigned int *val)
@@ -66,6 +74,7 @@ static int regmap_read(struct regmap *m, int reg, unsigned int *val)
 static int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state)
 {
 	if (fault()) return -EIO;
+	pin_changes++;
 	p->uart = state->uart;
 	return 0;
 }
@@ -153,6 +162,8 @@ static void reset(void)
 	map.reg[FSA_DETECTION] = BIT(2);
 	map.reg[FSA_JACK] = BIT(1);
 	step = fail_at = 0;
+	writes = pin_changes = 0;
+	stuck_usb = false;
 }
 static void send_mode(unsigned int mode, bool alt)
 {
@@ -170,9 +181,102 @@ static void run_after(unsigned int ms)
 static void restored(void)
 {
 	assert(!f.reported && !input.hp && !f.audio && !f.restore && !f.detect.delay);
+	assert(!f.check_usb && (map.reg[FSA_STATUS] & 0xf) == 0x5);
 	assert(pins.uart && map.reg[FSA_FUNCTION] == 0x48);
 	assert(map.reg[FSA_SETTINGS] == 0x98 && map.reg[FSA_CONTROL] == 0x18);
 }
+static void warm_reset(void)
+{
+	for (int status = 0; status < 256; status++) {
+		reset();
+		map.reg[FSA_STATUS] = status;
+		/* A boot-time SAFE or debug event must not guess the route. */
+		send_mode(TYPEC_STATE_SAFE, false);
+		send_mode(TYPEC_MODE_DEBUG, false);
+		send_mode(TYPEC_STATE_USB, true);
+		assert(!step);
+		send_mode(TYPEC_STATE_USB, false);
+		if ((status & 15) == 0xa) {
+			restored();
+			assert(writes == 4 && pin_changes == 1);
+			send_mode(TYPEC_STATE_USB, false);
+			assert(writes == 4 && pin_changes == 1);
+		} else {
+			assert(step == 1 && !writes && !pin_changes);
+		}
+		assert(!input.sync && !f.detect.delay);
+	}
+
+	/* Read failures are rechecked without assuming the switch state. */
+	reset();
+	fail_at = -1;
+	send_mode(TYPEC_STATE_USB, false);
+	for (int i = 0; i < 3; i++) run_after(50);
+	assert(step == 4 && !writes && !pin_changes && !f.detect.delay);
+	assert(!f.check_usb && !f.restore && !input.sync);
+	reset();
+	fail_at = 1;
+	send_mode(TYPEC_STATE_USB, false);
+	assert(!writes && !pin_changes && f.check_usb);
+	run_after(50);
+	restored();
+	assert(writes == 4 && !input.sync);
+
+	/* A new attach or alternate mode supersedes the queued read. */
+	reset();
+	fail_at = 1;
+	send_mode(TYPEC_STATE_USB, false);
+	send_mode(TYPEC_MODE_DEBUG, false);
+	detect_jack(&f.detect.work);
+	assert(!f.check_usb && !f.detect.delay && !writes);
+	reset();
+	fail_at = 1;
+	send_mode(TYPEC_STATE_USB, false);
+	send_mode(TYPEC_MODE_AUDIO, false);
+	detect_jack(&f.detect.work);
+	assert(f.audio && !input.sync && !f.check_usb);
+	run_after(200);
+	assert(input.hp);
+	send_mode(TYPEC_STATE_SAFE, false);
+	restored();
+
+	/* On an uncertain post-write read, don't rewrite a working route. */
+	reset();
+	fail_at = 7;
+	send_mode(TYPEC_STATE_USB, false);
+	assert(f.check_usb && writes == 4 && !input.sync);
+	run_after(50);
+	restored();
+	assert(writes == 4 && pin_changes == 1);
+
+	/* A switch that ACKed but stayed in analog mode needs another
+	 * restore. A permanently stuck switch must not cause a busy loop.
+	 */
+	for (int recover = 0; recover <= 3; recover++) {
+		reset();
+		stuck_usb = true;
+		send_mode(TYPEC_MODE_AUDIO, false);
+		run_after(200);
+		assert(input.hp);
+		send_mode(TYPEC_STATE_SAFE, false);
+		assert(!input.hp && f.check_usb && f.detect.delay == 50);
+		unsigned int initial = writes;
+		for (int i = 1; i <= 3; i++) {
+			if (i == recover) stuck_usb = false;
+			run_after(50);
+			assert(writes == initial + 4 * i);
+			if (i == recover) break;
+		}
+		assert(!f.detect.delay && !f.check_usb && input.sync == 2);
+		if (!recover) {
+			assert(f.retries == 3 && map.reg[FSA_STATUS] == 0xa);
+			stuck_usb = false;
+			send_mode(TYPEC_STATE_USB, false);
+		}
+		restored();
+	}
+}
+
 static void cases(void)
 {
 	unsigned int n = 0;
@@ -200,11 +304,13 @@ static void cases(void)
 	}
 	assert(tcpci_to_typec_cc(1, true) == TYPEC_CC_RP_DEF);
 	assert(tcpci_to_typec_cc(1, false) == TYPEC_CC_RA);
+	map.reg[FSA_STATUS] = 0x5;
 	for (int mode = 0; mode < 256; mode++) {
 		if (mode != TYPEC_MODE_AUDIO) send_mode(mode, false);
 		send_mode(mode, true);
 	}
-	assert(!step && !input.sync && !f.detect.delay);
+	assert(step == 1 && !writes && !pin_changes && !input.sync && !f.detect.delay);
+	warm_reset();
 
 	for (int status = 0; status < 256; status++) {
 		for (int event = 0; event < 4; event++) {
@@ -228,7 +334,7 @@ static void cases(void)
 		}
 	}
 
-	for (int pos = 1; pos <= 14; pos++) {
+	for (int pos = 1; pos <= 15; pos++) {
 		reset();
 		fail_at = pos;
 		send_mode(TYPEC_MODE_AUDIO, false);
@@ -239,7 +345,7 @@ static void cases(void)
 		} else {
 			assert(input.hp);
 			send_mode(TYPEC_STATE_USB, false);
-			assert(!input.hp && f.restore && !f.audio);
+			assert(!input.hp && (f.restore || f.check_usb) && !f.audio);
 			run_after(50);
 			restored();
 		}
@@ -248,6 +354,7 @@ static void cases(void)
 	send_mode(TYPEC_MODE_AUDIO, false);
 	send_mode(TYPEC_STATE_USB, false);
 	restored();
+	map.reg[FSA_STATUS] = 0xa;
 	send_mode(TYPEC_MODE_AUDIO, false);
 	detect_jack(&f.detect.work); /* stale worker after a rapid re-plug */
 	assert(!input.sync && f.detect.delay == 200);
@@ -266,8 +373,8 @@ static void cases(void)
 	send_mode(TYPEC_MODE_AUDIO, false);
 	restored();
 	assert(input.sync == 2);
-	printf("PASS %u jack/status combinations, 14 I/O faults, 32 OF cases, "
-	       "sink CC, USB/debug, hotplug, retries and shutdown\n", n);
+	printf("PASS %u jack/status combinations, 256 USB states, 15 I/O faults, 32 OF cases, "
+	       "sink CC, USB/debug, warm boot, stuck route, replug, retries and shutdown\n", n);
 }
 int main(void)
 {

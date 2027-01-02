@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 g=${GKI:-$HOME/cannon/gki-6.18.39}
-o=$(realpath -m "${TYPEC_AUDIO_OUT:-../../../out/j10-069/all106/typec-audio}")
+o=$(realpath -m "${TYPEC_AUDIO_OUT:-../../../out/j10-069/all106/typec-next}")
 base=$(realpath "${TYPEC_AUDIO_BASE:-../../../out/j10-069/all105/combined}")
 b="$o/build"
 mkdir -p "$b" "$o/ko"

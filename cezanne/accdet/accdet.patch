@@ -1,0 +1,70 @@
+--- j10-fsa4480.c
++++ j10-fsa4480.c
+@@ -10,6 +10,8 @@
+ #include <linux/usb/typec_altmode.h>
+ #include <linux/usb/typec_mux.h>
+ 
++#include "accdet-state.h"
++
+ #define FSA_ID		0x00
+ #define FSA_SETTINGS	0x04
+ #define FSA_CONTROL	0x05
+@@ -29,24 +31,17 @@
+ 	struct pinctrl_state *uart_on, *uart_off;
+ 	struct mutex lock;
+ 	struct delayed_work detect;
+-	bool audio, restore, stopped, reported, check_usb;
++	bool audio, restore, stopped, routed, check_usb;
++	struct regmap *pmic;
++	struct iio_channel *adc;
++	struct delayed_work poll;
++	struct j10_sample sample;
++	unsigned int limits[4], epoch, misses;
++	int offset;
+ 	unsigned int retries;
+ };
+ 
+-/* Stock mt6359 accdet.c sends one switch on insertion and clears both
+- * on removal. Never assert a microphone on the basis of a CC or FSA
+- * status bit. It requires the PMIC's powered AB measurement.
+- */
+-static void report_output(struct j10_fsa *fsa, bool inserted)
+-{
+-	if (fsa->reported == inserted)
+-		return;
+-	input_report_switch(fsa->input, SW_HEADPHONE_INSERT, inserted);
+-	if (!inserted)
+-		input_report_switch(fsa->input, SW_MICROPHONE_INSERT, 0);
+-	input_sync(fsa->input);
+-	fsa->reported = inserted;
+-}
++#include "accdet.h"
+ 
+ static int restore_usb(struct j10_fsa *fsa)
+ {
+@@ -352,6 +347,7 @@
+ 	fsa->input->id.bustype = BUS_HOST;
+ 	input_set_capability(fsa->input, EV_SW, SW_HEADPHONE_INSERT);
+ 	input_set_capability(fsa->input, EV_SW, SW_MICROPHONE_INSERT);
++	j10_accdet_init(fsa);
+ 	ret = input_register_device(fsa->input);
+ 	if (ret)
+ 		return ret;
+@@ -365,7 +361,8 @@
+ 		typec_mux_unregister(fsa->mux);
+ 		return dev_err_probe(dev, ret, "mux unavailable, load before TCPM\n");
+ 	}
+-	dev_info(dev, "Type-C mux published, ACCDET output only\n");
++	dev_info(dev, "Type-C mux published, ACCDET readout=%u keys=%u\n",
++		 !!fsa->pmic, !!fsa->adc);
+ 	return 0;
+ }
+ 
+@@ -379,6 +376,7 @@
+ 		dev_err(fsa->dev, "USB restore failed on shutdown\n");
+ 	mutex_unlock(&fsa->lock);
+ 	cancel_delayed_work_sync(&fsa->detect);
++	cancel_delayed_work_sync(&fsa->poll);
+ }
+ 
+ static void j10_fsa_remove(struct i2c_client *client)

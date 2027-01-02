@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 cd "$(dirname "$0")"
-o=$(realpath "${TYPEC_AUDIO_OUT:-../../../out/j10-069/all106/typec-audio}")
+o=$(realpath "${TYPEC_AUDIO_OUT:-../../../out/j10-069/all106/typec-next}")
 g=${GKI:-$HOME/cannon/gki-6.18.39}
 base=$(realpath "${TYPEC_AUDIO_BASE:-../../../out/j10-069/all105/combined}")
 python3 - "$o" "$g" "$base" <<'PY'
