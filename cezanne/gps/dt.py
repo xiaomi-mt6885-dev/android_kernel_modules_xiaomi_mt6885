@@ -42,7 +42,10 @@ def resources(dt):
         expect(dt, node, "#size-cells", "2")
     expect(dt, "/reserved-memory", "ranges", "")
     expect(dt, GPS, "compatible", "mediatek,mt6885-gps", "s")
-    if props(dt, GPS) & {"emi-addr", "emi-size"}:
+    gps_props = props(dt, GPS)
+    if "b13b14-status-addr" in gps_props:
+        raise ValueError("J10 has no MD to GPS status register")
+    if gps_props & {"emi-addr", "emi-size"}:
         raise ValueError("GPS already has an LK memory configuration")
     if props(dt, POOL) & {"reg", "reusable", "linux,phandle", "linux,cma-default", "linux,dma-default"}:
         raise ValueError("Expected a standalone dynamic GPS reservation")

@@ -35,6 +35,7 @@ def run(base, overlay, folder):
             (POOL, "size", "0", "80000"), (POOL, "alignment", "0", "1000"),
             (POOL, "reg", "0", "0", "0", "100000"), (POOL, "reusable"),
             (POOL, "alloc-ranges", "0", "0", "0", "80000000"),
+            (GPS, "b13b14-status-addr", "10003304"),
             (GPS, "emi-addr", "0"), (GPS, "emi-size", "100000"),
             (GPS, "memory-region", "1")]:
         reject(prepare_base, copyfile(tree, bad), *mutation)
@@ -49,10 +50,12 @@ def run(base, overlay, folder):
     check(merged)
     for mutation in [
             (GPS, "memory-region", get(merged, "/reserved-memory/consys-reserve-memory", "phandle")),
+            (GPS, "memory-region", get(merged, POOL, "phandle"), "0"),
+            (GPS, "b13b14-status-addr", "0"),
             (GPS, "interrupts", "0", "17f", "4"), (GPS, "reg", "0", "0"),
             (GPS, "pinctrl-1", get(merged, GPS, "pinctrl-2"))]:
         reject(check, copyfile(merged, bad), *mutation)
-    print("PASS GPS memory, overlay, four registers, seven IRQs, L1/L5 pins and 20 invalid trees")
+    print("PASS GPS memory, overlay, four registers, seven IRQs, L1/L5 pins and 23 invalid trees")
 
 
 if __name__ == "__main__":
