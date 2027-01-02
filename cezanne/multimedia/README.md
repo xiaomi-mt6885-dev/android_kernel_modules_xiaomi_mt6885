@@ -1,7 +1,8 @@
 # J10 multimedia modules
 
 Run each build.sh from its directory. Set GKI to the ACK tree if needed.
-The default output directories are under out/j10-069/all105/camera.
+JPEG, gates and VPU default to out/j10-069/all105/camera. VCU control
+defaults to out/j10-069/all106/multimedia/control and the 105 sco-lk DT.
 All builds compare imported CRCs with the vendor and target GKI tables.
 
 ## JPEG and media clock providers
@@ -29,9 +30,10 @@ Both are bench builds. Leave them out of automatic loading.
 * control/build.sh takes CONTROL_DT and CONTROL_OUT. The private
   /dev/j10-vcu-ipi node implements the 88-byte stock GET and SET messages
   for two independent decoder and encoder queues. j10-vcu-ipi-check
-  provides a simulated daemon. The transport supports capabilities,
-  replies and timeout handling. The production vpud process, hardware
-  codec queues, DMA and GCE submission still require integration.
+  provides a simulated daemon. See [VCU control](control/README.md)
+  for the 106 shared-memory and VDEC/VENC capability query tests.
+  The production vpud process, hardware codec queues, DMA and GCE
+  submission still require integration.
 * vpu/build.sh takes VPU_DT and VPU_OUT. The /dev/j10-vpu-dir client
   j10-vpu-dir-check defaults to validating the three-core DT layout,
   reserved region and PFNs without mapping image data. Keep the optional

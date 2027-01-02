@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <stdio.h>
 #include <assert.h>
-#include "vcu.h"
+#include "query.h"
 _Static_assert(sizeof(struct j10_run) == 28, "A12 vpud initialization");
 _Static_assert(J10_VCU_SET == 0x40587600, "A12 vpud SET");
 _Static_assert(J10_VCU_GET == 0xc058760a, "A12 vpud GET");
@@ -10,6 +10,8 @@ _Static_assert(J10_VCU_GET == 0xc058760a, "A12 vpud GET");
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <stdint.h>
 static int fd;
 static void *xfer(void *arg)
 {
@@ -18,6 +20,69 @@ static void *xfer(void *arg)
 	assert(!ioctl(fd, J10_VCU_XFER, &msg));
 	assert(msg.len == 1 && msg.buf[0] == 124 && !msg.buf[1]);
 	return NULL;
+}
+
+static void *query(void *arg)
+{
+	struct j10_query *q = arg;
+
+	assert(!ioctl(fd, J10_VCU_QUERY, q));
+	assert(q->count == 1);
+	if (q->table == J10_FORMATS)
+		assert(q->formats[0].planes == 1 && q->formats[0].type == q->codec);
+	else
+		assert(q->sizes[0].max_w == 1920 && q->sizes[0].max_h == 1088);
+	return NULL;
+}
+
+static void query_tables(void)
+{
+	int rw = PROT_READ | PROT_WRITE;
+	void *alias = mmap(NULL, J10_DMEM_SIZE, rw, MAP_SHARED, fd, J10_DMEM_ALLOC);
+	void *area = mmap((void *)0x40000000UL, J10_DMEM_SIZE, rw, MAP_SHARED, fd,
+			  J10_DMEM_COMMIT);
+	struct j10_query q = { 0 };
+
+	assert(alias != MAP_FAILED && area != MAP_FAILED);
+	assert((uintptr_t)area <= (1ULL << 32) - J10_DMEM_SIZE);
+	assert(mmap(NULL, 4096, rw, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EINVAL);
+	for (q.codec = 0; q.codec <= J10_ENC; q.codec++) {
+		for (q.table = 0; q.table <= J10_SIZES; q.table++) {
+			struct j10_ipi msg = { .id = q.codec ? 14 : 1 };
+			struct j10_query_req req;
+			struct j10_query_ack ack = { 0 };
+			struct j10_format fmt = { 0x34363248, q.codec, 1 };
+			struct j10_framesize size = { 0x34363248, 1, 2, 32, 1920, 16, 64, 1088, 8 };
+			pthread_t th;
+
+			memset(alias, 0, J10_DMEM_SIZE);
+			assert(!pthread_create(&th, NULL, query, &q));
+			assert(!ioctl(fd, J10_VCU_GET, &msg) && msg.len == sizeof(req));
+			memcpy(&req, msg.buf, sizeof(req));
+			assert(req.op == (q.codec ? 0xc004 : 0xa006));
+			assert(req.id == q.table + (q.codec ? 0 : 8));
+			if (q.table)
+				memcpy(alias, &size, sizeof(size));
+			else
+				memcpy(alias, &fmt, sizeof(fmt));
+			assert(!memcmp(alias, area, sizeof(size)));
+			ack.op = req.op + 0x1000;
+			ack.instance = req.instance;
+			ack.output = req.output;
+			ack.id = req.id;
+			ack.addr = (uintptr_t)area;
+			msg.len = sizeof(ack);
+			memcpy(msg.buf, &ack, sizeof(ack));
+			assert(!ioctl(fd, J10_VCU_SET, &msg));
+			assert(!pthread_join(th, NULL));
+		}
+	}
+	assert(!munmap(area, J10_DMEM_SIZE));
+	q.codec = J10_DEC;
+	q.table = J10_FORMATS;
+	assert(ioctl(fd, J10_VCU_QUERY, &q) == -1 && errno == ENXIO);
+	assert(!munmap(alias, J10_DMEM_SIZE));
+	puts("VCU test daemon mapped DMEM and answered four capability queries");
 }
 
 int main(void)
@@ -47,6 +112,7 @@ int main(void)
 	}
 	for (int i = 0; i < 2; i++)
 		assert(!pthread_join(th[i], NULL));
+	query_tables();
 	close(fd);
 	puts("VCU IPI both lanes passed with test daemon");
 	return 0;
