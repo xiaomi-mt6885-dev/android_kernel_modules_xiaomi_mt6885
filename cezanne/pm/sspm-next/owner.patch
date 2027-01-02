@@ -1,0 +1,86 @@
+--- j10-sspm.c
++++ j10-sspm.c
+@@ -8,10 +8,11 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+-#include "layout.h"
++#include "cfg.h"
+ 
+ struct j10_sspm {
+ 	void __iomem *box;
++	void __iomem *cfg;
+ 	struct regmap *top, *infra;
+ 	struct j10_reader io;
+ 	u32 offset[J10_BLOCKS];
+@@ -69,6 +70,36 @@
+ }
+ static DEVICE_ATTR_ADMIN_RO(snapshot);
+ 
++static ssize_t cfg_status_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct j10_sspm *ss = dev_get_drvdata(dev);
++	struct j10_cfg_status st;
++	int ret;
++
++	if (!device_trylock(dev))
++		return -EBUSY;
++	mutex_lock(&ss->lock);
++	if (!device_is_bound(dev))
++		ret = -ENODEV;
++	else if (ss->suspended)
++		ret = -EAGAIN;
++	else {
++		ret = check_clock(ss);
++		if (!ret) {
++			ret = j10_cfg_decode(readl(ss->cfg + J10_SSPM_CFG_SEMA), &st);
++			if (!ret)
++				ret = check_clock(ss);
++		}
++	}
++	mutex_unlock(&ss->lock);
++	device_unlock(dev);
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "raw=%#x semaphore0=%u\n", st.raw, st.semaphore0);
++}
++static DEVICE_ATTR_ADMIN_RO(cfg_status);
++
+ static ssize_t regions_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	static const char * const names[] = {
+@@ -85,7 +116,8 @@
+ }
+ static DEVICE_ATTR_ADMIN_RO(regions);
+ static struct attribute *j10_attrs[] = {
+-	&dev_attr_regions.attr, &dev_attr_snapshot.attr, NULL
++	&dev_attr_regions.attr, &dev_attr_snapshot.attr, &dev_attr_cfg_status.attr,
++	NULL
+ };
+ ATTRIBUTE_GROUPS(j10);
+ 
+@@ -161,7 +193,13 @@
+ 			shared = r;
+ 	}
+ 	ss->box = devm_ioremap_resource(&pdev->dev, shared);
+-	return PTR_ERR_OR_ZERO(ss->box);
++	if (IS_ERR(ss->box))
++		return PTR_ERR(ss->box);
++	r = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cfgreg");
++	if (!r)
++		return -EINVAL;
++	ss->cfg = devm_ioremap_resource(&pdev->dev, r);
++	return PTR_ERR_OR_ZERO(ss->cfg);
+ }
+ 
+ static int j10_probe(struct platform_device *pdev)
+@@ -225,7 +263,7 @@
+ static const struct of_device_id j10_ids[] = {
+ 	{ .compatible = "mediatek,sspm" }, {}
+ };
+-MODULE_DEVICE_TABLE(of, j10_ids);
++
+ static struct platform_driver j10_driver = {
+ 	.probe = j10_probe,
+ 	.driver = {

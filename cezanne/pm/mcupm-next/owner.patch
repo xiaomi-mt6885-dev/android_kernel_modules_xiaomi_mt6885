@@ -1,0 +1,76 @@
+--- j10-mcupm-v1.c
++++ j10-mcupm-v1.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* MT6885 v1 MCUPM mailbox owner. Reserve resources and expose TASK_STA
++/* MT6885 v1 MCUPM mailbox owner. Reserve resources and expose status
+  * on demand. TX and interrupt delivery must stay off until both types
+  * of CPU_DVFS response have a verified consumer.
+  */
+@@ -10,8 +10,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ 
+-#include "j10-mcupm.h"
+-#include "j10-v1.h"
++#include "snapshot.h"
+ 
+ struct j10_mcupm {
+ 	struct j10_v1_ops io;
+@@ -56,11 +55,18 @@
+ 	return readl(mc->box[box] + byte);
+ }
+ 
+-static ssize_t task_state_show(struct device *dev, struct device_attribute *attr,
+-			       char *buf)
++static ssize_t j10_show(struct device *dev, struct device_attribute *attr, char *buf);
++
++static struct device_attribute dev_attr_task_state = __ATTR(task_state, 0400, j10_show, NULL);
++static struct device_attribute dev_attr_mcdi_state = __ATTR(mcdi_state, 0400, j10_show, NULL);
++static struct device_attribute dev_attr_timesync = __ATTR(timesync, 0400, j10_show, NULL);
++
++static ssize_t j10_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	struct j10_mcupm *mc = dev_get_drvdata(dev);
+ 	struct j10_mcupm_sample s;
++	struct j10_mcdi m;
++	struct j10_timesync t;
+ 	int ret;
+ 
+ 	/* Unbind waits for sysfs users. Avoid blocking on the device lock
+@@ -73,17 +79,33 @@
+ 		return -ENODEV;
+ 	}
+ 	mutex_lock(&mc->lock);
+-	ret = mc->suspended ? -EAGAIN : j10_v1_task(&mc->io, &s);
++	if (mc->suspended)
++		ret = -EAGAIN;
++	else if (attr == &dev_attr_mcdi_state)
++		ret = j10_read_mcdi(&mc->io, &m);
++	else if (attr == &dev_attr_timesync)
++		ret = j10_read_timesync(&mc->io, &t);
++	else
++		ret = j10_v1_task(&mc->io, &s);
+ 	mutex_unlock(&mc->lock);
+ 	device_unlock(dev);
+ 	if (ret)
+ 		return ret;
++	if (attr == &dev_attr_mcdi_state)
++		return sysfs_emit(buf,
++			"ctrl=0x%x cm=%u l3=%u buck=%u pll=%u task=%u task_ready=%u wake_cpu=%u\n",
++			m.ctrl, !!(m.ctrl & BIT(3)), m.l3, m.buck, m.pll,
++			m.state.task, m.state.task_ready, m.wake_cpu);
++	if (attr == &dev_attr_timesync)
++		return sysfs_emit(buf, "version=%u frozen=%u tick=%llu ts=%llu\n",
++				  t.version, t.frozen, t.tick, t.ts);
+ 	return sysfs_emit(buf, "task=%u task_ready=%u\n", s.task, s.task_ready);
+ }
+ 
+-static DEVICE_ATTR_ADMIN_RO(task_state);
+ static struct attribute *j10_attrs[] = {
+ 	&dev_attr_task_state.attr,
++	&dev_attr_mcdi_state.attr,
++	&dev_attr_timesync.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(j10);
