@@ -1,0 +1,4 @@
+0dee6c7b7d6714ff9ed3eeeef4e1860b9c7a945ef7be9eb206effd9a93adb36e  imx682sunny_mipi_raw/imx682sunnymipiraw_Sensor.c
+6865c8ba607dce64b9134ec87d2e846a44d7208905ed70f78956c515ac280cce  imx682sunny_mipi_raw/imx682sunnymipiraw_Sensor.h
+e9e03e0d42d11f85c5e4eaf4399c58a7aff683fb53a648d4273657a82ea49e58  imgsensor.c
+8eda1290a50a41d64028690cf664c781c3e2ac50474ddc8e499cb707960932a1  ../../../inc/kd_imgsensor_define.h

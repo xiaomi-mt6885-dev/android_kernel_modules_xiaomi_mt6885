@@ -32,6 +32,16 @@ static int copy_user(void *dst, const void *src, size_t n)
 static int fd;
 #endif
 #include "j10-query.h"
+#include "test-exposure.h"
+
+static int query_exposure(unsigned int cmd, struct j10_request *q)
+{
+#ifdef DEVICE_TEST
+	return ioctl(fd, cmd, q);
+#else
+	return j10_query(cmd, q, IMX682_ID);
+#endif
+}
 
 static void request(unsigned int cmd, struct j10_request *q)
 {
@@ -117,6 +127,7 @@ int main(void)
 	q = (struct j10_request){ 0, 0, PTR(info), PTR(res) };
 	request(J10_GETINFO2, &q);
 	assert(!memcmp(info, j10_info, sizeof(info)) && !memcmp(res, j10_resolution, sizeof(res)));
+	check_exposure(0, ARRAY_SIZE(j10_modes), query_exposure);
 	assert(info[J10_CLOCK_OFFSET] == 24 && info[J10_MODES_OFFSET] == 9);
 	assert(res[0] == 4624 && res[1] == 3472 && res[16] == 9248 && res[17] == 6944);
 	for (unsigned int i = 0; i < ARRAY_SIZE(j10_modes); ++i) {

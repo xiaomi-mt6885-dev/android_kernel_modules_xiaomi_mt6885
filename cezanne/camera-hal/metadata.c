@@ -61,6 +61,9 @@ int main(void)
 	assert(SENSOR_FEATURE_GET_MIPI_PIXEL_RATE == 3111);
 	assert(SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO == 3129);
 	assert(SENSOR_FEATURE_GET_PERIOD_BY_SCENARIO == 3130);
+	assert(SENSOR_FEATURE_GET_GAIN_RANGE_BY_SCENARIO == 3133);
+	assert(SENSOR_FEATURE_GET_BASE_GAIN_ISO_AND_STEP == 3134);
+	assert(SENSOR_FEATURE_GET_MIN_SHUTTER_BY_SCENARIO == 3135);
 	assert(s->sensor_id == 0x0682 && s->sensor_mode_num == 9);
 	assert(!strcmp(SENSOR_DRVNAME_IMX682SUNNY_MIPI_RAW, "imx682sunny_mipi_raw"));
 	memset(&info, 0, sizeof(info));
@@ -92,6 +95,11 @@ int main(void)
 							  SensorClockFreq));
 	printf("#define J10_MODES_OFFSET %zu\n", offsetof(struct ACDK_SENSOR_INFO_STRUCT,
 							  SensorModeNum));
+	assert(s->min_gain && s->max_gain >= s->min_gain && s->gain_step);
+	assert(s->min_gain_iso && s->min_shutter);
+	printf("static const struct j10_exposure j10_ae = { %u, %u, %u, %u, %u, %u, %u };\n",
+	       s->min_gain, s->max_gain, s->min_gain_iso, s->gain_step, s->gain_type,
+	       s->min_shutter, J10_STOCK_EXP_STEP);
 	puts("static const struct j10_mode j10_modes[] = {");
 	for (int i = 0; i < 9; ++i) {
 		const struct imgsensor_mode_struct *m = modes[i];

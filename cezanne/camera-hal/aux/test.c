@@ -26,6 +26,7 @@ static int copy_user(void *to, const void *from, size_t n)
 }
 #endif
 #include "aux.h"
+#include "../test-exposure.h"
 
 #ifndef DEVICE_TEST
 struct aux_bus {
@@ -50,6 +51,38 @@ static int aux_byte(struct aux_bus *b, unsigned int addr, unsigned int reg,
 		return -EREMOTEIO;
 	*value = p[3] ^ (b->calls == b->corrupt);
 	return 0;
+}
+
+static unsigned int attempts;
+static int handoff_error;
+
+static int identify(unsigned int slot)
+{
+	struct aux_bus b = { .slot = slot };
+
+	attempts++;
+	return handoff_error ?: read_id(&b, slot);
+}
+
+static void session_test(unsigned int slot)
+{
+	struct aux_session first = {}, second = {};
+	struct j10_driver_info result = {};
+	__u32 len = sizeof(result);
+	struct j10_request q = { slot, J10_SET_DRIVER, PTR(&result), PTR(&len) };
+
+	attempts = 0;
+	assert(!aux_select(&first, slot) && attempts == 1);
+	assert(!aux_query(J10_FEATURE, &q, first.measured));
+	assert(aux_query(J10_FEATURE, &q, second.measured) == -ENODEV);
+	handoff_error = -EHOSTDOWN;
+	assert(aux_select(&first, slot) == -EHOSTDOWN && attempts == 2);
+	assert(aux_query(J10_FEATURE, &q, first.measured) == -ENODEV);
+	handoff_error = 0;
+	assert(!aux_select(&first, slot) && attempts == 3);
+	assert(!aux_select(&first, slot % 4 + 1) && attempts == 4);
+	assert(aux_query(J10_FEATURE, &q, first.measured) == -ENODEV);
+	assert(aux_select(&first, 5) == -ENODEV && attempts == 4 && !first.measured);
 }
 
 static void inject(unsigned int slot)
@@ -88,6 +121,7 @@ static int exercise(unsigned int slot)
 
 #ifndef DEVICE_TEST
 	inject(slot);
+	session_test(slot);
 	assert(aux_query(J10_FEATURE, &q, 0) == -ENODEV);
 	assert(aux_query(J10_FEATURE, &q, 0x682) == -ENODEV);
 	len = 47;
@@ -103,6 +137,7 @@ static int exercise(unsigned int slot)
 	q = (struct j10_request){ slot, 0, PTR(info), PTR(res) };
 	assert(!ask(J10_GETINFO2, &q));
 	assert(!memcmp(info, d->info, sizeof(info)) && !memcmp(res, d->res, sizeof(res)));
+	check_exposure(slot, d->count, ask);
 	for (unsigned int i = 0; i < d->count; ++i) {
 		const struct j10_mode *m = &d->modes[i];
 		const unsigned int req[] = { J10_PERIOD, J10_PCLK, J10_MIPI, J10_FPS };
@@ -151,7 +186,7 @@ int main(void)
 	assert(ARRAY_SIZE(routes) == ARRAY_SIZE(aux_table));
 	for (unsigned int i = 1; i < ARRAY_SIZE(routes); ++i)
 		assert(!exercise(i));
-	puts("Host simulated ID, 20 fault injections and 93 descriptor calls PASS");
+	puts("Host simulated ID, 20 injected faults, isolated selections and exposure calls PASS");
 	return 0;
 }
 #endif

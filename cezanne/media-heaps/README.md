@@ -6,6 +6,11 @@ mtk_mm nodes provided by this kernel. On this ROM, media.swcodec uses the
 camera group and cannot open the default root-only nodes. Screen recording
 then fails during Codec2 linear block allocation.
 
+The [v3 candidate](v3/README.md) adds a bounded service-stage retry,
+mixed-state repair and permission readback. It has host coverage only.
+
+## Archived v2
+
 For the tested KernelSU installation, build a separate optional module
 from this directory and install it with the manager.
 

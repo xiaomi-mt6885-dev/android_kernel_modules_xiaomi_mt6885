@@ -8,6 +8,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "aux.h"
 
@@ -17,7 +18,6 @@ struct aux_bus {
 };
 
 static DEFINE_MUTEX(aux_lock);
-static unsigned int seen[ARRAY_SIZE(routes)];
 
 static int aux_byte(struct aux_bus *bus, unsigned int addr, unsigned int reg,
 		    unsigned int len, unsigned char *value)
@@ -141,13 +141,34 @@ out:
 	return ret;
 }
 
+static int aux_open(struct inode *inode, struct file *file)
+{
+	struct aux_session *session;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+	if (!session)
+		return -ENOMEM;
+	file->private_data = session;
+	return nonseekable_open(inode, file);
+}
+
+static int aux_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+
 static long aux_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct aux_session *session = file->private_data;
 	void __user *ptr = (void __user *)arg;
 	struct j10_request q;
 	unsigned int id;
 	u32 len;
 	int ret = 0;
+	bool select;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -157,29 +178,26 @@ static long aux_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -EFAULT;
 	if (!q.index || q.index >= ARRAY_SIZE(routes))
 		return -ENODEV;
-	if (cmd == J10_FEATURE && q.feature == J10_SET_DRIVER) {
+	select = cmd == J10_FEATURE && q.feature == J10_SET_DRIVER;
+	if (select) {
 		if (!q.payload || !access_ok(u64_to_user_ptr(q.payload), sizeof(struct j10_driver_info)) ||
 		    copy_from_user(&len, u64_to_user_ptr(q.aux), sizeof(len)))
 			return -EFAULT;
 		if (len != sizeof(struct j10_driver_info))
 			return -EINVAL;
-		mutex_lock(&aux_lock);
-		if (!seen[q.index]) {
-			ret = identify(q.index);
-			if (!ret)
-				WRITE_ONCE(seen[q.index], aux_table[q.index].id);
-		}
-		mutex_unlock(&aux_lock);
-		if (ret)
-			return ret;
 	}
-	id = READ_ONCE(seen[q.index]);
-	return aux_query(cmd, ptr, id);
+	mutex_lock(&aux_lock);
+	if (select)
+		ret = aux_select(session, q.index);
+	id = session->measured;
+	mutex_unlock(&aux_lock);
+	return ret ?: aux_query(cmd, &q, id);
 }
 
 static const struct file_operations aux_ops = {
 	.owner = THIS_MODULE,
-	.open = nonseekable_open,
+	.open = aux_open,
+	.release = aux_release,
 	.unlocked_ioctl = aux_ioctl,
 };
 static struct miscdevice aux_dev = {

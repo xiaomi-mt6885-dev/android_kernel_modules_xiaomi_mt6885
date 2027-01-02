@@ -9,6 +9,15 @@
 #include <unistd.h>
 #include "j10-sen-abi.h"
 
+/* Keep each node paired with its own module presence check. */
+#ifdef J10_IDLE
+#define SEN_MODULE_PATH "/sys/module/j10_sen_idle"
+#define SEN_DEVICE_PATH "/dev/j10-seninf"
+#else
+#define SEN_MODULE_PATH "/sys/module/j10_sen_enum"
+#define SEN_DEVICE_PATH "/dev/seninf"
+#endif
+
 #ifndef DEVICE_TEST
 enum { SEN };
 struct sen {
@@ -66,6 +75,14 @@ int main(void)
 	struct sen_mclk m = { .on = 1, .mhz = 24 };
 	unsigned int offset, pages, count = 0;
 
+#ifdef J10_IDLE
+	assert(!strcmp(SEN_MODULE_PATH, "/sys/module/j10_sen_idle"));
+	assert(!strcmp(SEN_DEVICE_PATH, "/dev/j10-seninf"));
+#else
+	assert(!strcmp(SEN_MODULE_PATH, "/sys/module/j10_sen_enum"));
+	assert(!strcmp(SEN_DEVICE_PATH, "/dev/seninf"));
+#endif
+	puts("SENINF check targets " SEN_MODULE_PATH " and " SEN_DEVICE_PATH);
 	test_mux();
 	assert(SEN_RANGES == 0xc0187328 && SEN_SET_MCLK == 0xc00c733c);
 	assert(SEN_FREQS == 0xc02c7364 && SEN_CUR_FREQ == 0xc0047369);
@@ -104,10 +121,12 @@ int main(void)
 	return 0;
 }
 #else
-/* Run only after the manual module has been loaded, never on 4.14. */
+/* Run only with the matching module loaded, never on 4.14. */
 #define CHECK(call) do { if (!(call)) { \
 	fprintf(stderr, "%s: %s\n", #call, strerror(errno)); return 1; \
 } } while (0)
+/* Expand the path before CHECK stringifies it for diagnostics. */
+#define CHECK_MODULE(path) CHECK(!access(path, F_OK))
 
 int main(void)
 {
@@ -119,12 +138,8 @@ int main(void)
 	void *phy;
 	int fd;
 
-	CHECK(!access("/sys/module/j10_sen_enum", F_OK));
-#ifdef J10_IDLE
-	fd = open("/dev/j10-seninf", O_RDWR | O_CLOEXEC);
-#else
-	fd = open("/dev/seninf", O_RDWR | O_CLOEXEC);
-#endif
+	CHECK_MODULE(SEN_MODULE_PATH);
+	fd = open(SEN_DEVICE_PATH, O_RDWR | O_CLOEXEC);
 	CHECK(fd >= 0);
 	CHECK(!ioctl(fd, SEN_RANGES, &r));
 	CHECK(!memcmp(&r, &sen_abi, sizeof(r)));

@@ -51,11 +51,30 @@ streaming, arbitrary register access and unsupported features return an
 error. The board's static capabilities do not imply working CSI, ISP,
 autofocus, calibration, preview or image capture.
 
+## Auto-exposure descriptor queries
+
+The 4.14 sensor feature handlers and kd_imgsensor_define.h define these
+additional queries. They have been tested on the host. The earlier build
+080 measurements below predate them.
+
+| Feature | 64-bit payload slots in order |
+| --- | --- |
+| 3133 GET_GAIN_RANGE_BY_SCENARIO | scenario, minimum gain, maximum gain |
+| 3134 GET_BASE_GAIN_ISO_AND_STEP | minimum ISO, gain step, gain type |
+| 3135 GET_MIN_SHUTTER_BY_SCENARIO | scenario, minimum shutter, exposure step when present |
+
+MAIN returns gain 64 through 4096, ISO 50, step 1 and gain type 0.
+Minimum shutter is 9 lines with an exposure step of 2. Each MAIN request
+uses 24 bytes. The aux module shares this dispatcher and has per-sensor
+descriptors. These commands report limits only. They do not read current
+exposure or change sensor gain. The build checks the source assignment
+slots and enum values before generating data.
+
 ## Device checks
 
 After a manual load, verify the MAIN ID and cleanup messages, check the
 rails again and run j10-camera-check as root. It requests the ID, both
-info blocks and five fields for each of the nine modes. Check the result
+info blocks, gain metadata and seven queries for each of the nine modes. Check the result
 for 0682, imx682sunny_mipi_raw, 24 MHz, 4624 by 3472 preview and 9248 by
 6944 custom4. The diagnostic node defaults to 0600. For a HAL trial
 after boot, mirror the live phone's post-fs-data rules in

@@ -9,6 +9,7 @@ struct aux_info {
 	unsigned int id;
 	char name[32];
 	const unsigned char *info, *res;
+	const struct j10_exposure *ae;
 	const struct j10_mode *modes;
 	unsigned int count;
 };
@@ -68,24 +69,43 @@ static int read_id(struct aux_bus *bus, unsigned int slot)
 	return ((unsigned int)hi << 8 | lo) == aux_table[slot].id ? 0 : -ENODEV;
 }
 
-static long aux_query(unsigned int cmd, void __user *ptr, unsigned int measured)
+struct aux_session {
+	unsigned int measured;
+};
+
+/* The handoff belongs to another power owner. Each new selection requires
+ * a live measurement, including repeated requests on the same file.
+ */
+static int identify(unsigned int slot);
+
+static int aux_select(struct aux_session *session, unsigned int slot)
 {
-	struct j10_request q;
+	int ret;
+
+	session->measured = 0;
+	if (!slot || slot >= ARRAY_SIZE(aux_table))
+		return -ENODEV;
+	ret = identify(slot);
+	if (!ret)
+		session->measured = aux_table[slot].id;
+	return ret;
+}
+
+static long aux_query(unsigned int cmd, const struct j10_request *q, unsigned int measured)
+{
 	const struct aux_info *desc;
 	void __user *payload, *aux;
 	__u32 len;
 
 	if (cmd != J10_FEATURE && cmd != J10_GETINFO2)
 		return -ENOTTY;
-	if (copy_from_user(&q, ptr, sizeof(q)))
-		return -EFAULT;
-	if (!q.index || q.index >= ARRAY_SIZE(aux_table))
+	if (!q->index || q->index >= ARRAY_SIZE(aux_table))
 		return -ENODEV;
-	desc = &aux_table[q.index];
+	desc = &aux_table[q->index];
 	if (measured != desc->id)
 		return -ENODEV;
-	payload = u64_to_user_ptr(q.payload);
-	aux = u64_to_user_ptr(q.aux);
+	payload = u64_to_user_ptr(q->payload);
+	aux = u64_to_user_ptr(q->aux);
 	if (!payload || !aux)
 		return -EFAULT;
 	if (cmd == J10_GETINFO2) {
@@ -96,7 +116,7 @@ static long aux_query(unsigned int cmd, void __user *ptr, unsigned int measured)
 	}
 	if (copy_from_user(&len, aux, sizeof(len)))
 		return -EFAULT;
-	if (q.feature == J10_SET_DRIVER) {
+	if (q->feature == J10_SET_DRIVER) {
 		struct j10_driver_info result = { .id = measured };
 
 		if (len != sizeof(result))
@@ -104,7 +124,7 @@ static long aux_query(unsigned int cmd, void __user *ptr, unsigned int measured)
 		memcpy(result.name, desc->name, sizeof(result.name));
 		return copy_to_user(payload, &result, sizeof(result)) ? -EFAULT : 0;
 	}
-	return j10_query_mode(q.feature, payload, len, desc->modes, desc->count);
+	return j10_query_mode(q->feature, payload, len, desc->modes, desc->count, desc->ae);
 }
 #endif
 #endif

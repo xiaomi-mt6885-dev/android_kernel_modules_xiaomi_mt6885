@@ -6,6 +6,11 @@ import os
 import re
 import subprocess
 import sys
+from importlib.util import module_from_spec, spec_from_file_location
+
+spec = spec_from_file_location('j10_metadata', Path(__file__).resolve().parents[1] / 'prepare.py')
+shared = module_from_spec(spec)
+spec.loader.exec_module(shared)
 
 # Cezanne kd_camera_hw slot, driver, logical ID, declared mode count, preview size.
 SENSORS = [
@@ -31,7 +36,7 @@ def metadata(root, out, slot, name, ident, count, width, height):
     prefix = f'aux{slot}_'
     path = out / name
     path.mkdir(exist_ok=True)
-    parts = ['#define LOG_INF(...)', '#define per_frame 1', '#define ENABLE_PDAF 0',
+    parts = [shared.exposure_step(text), '#define LOG_INF(...)', '#define per_frame 1', '#define ENABLE_PDAF 0',
              fragment(text, r'^static struct imgsensor_info_struct imgsensor_info =', '\n};'),
              fragment(text, r'^static struct SENSOR_WINSIZE_INFO_STRUCT imgsensor_winsize_info\[', '\n};'),
              fragment(text, r'^static kal_uint32\s+get_resolution\(', '\n}'),
@@ -59,7 +64,7 @@ def metadata(root, out, slot, name, ident, count, width, height):
                     path/'extract.c', '-o', path/'extract'], check=True)
     raw = subprocess.check_output([path/'extract'], text=True)
     raw = raw.replace('j10_info', prefix+'info').replace('j10_resolution', prefix+'res')
-    raw = raw.replace('j10_modes', prefix+'modes')
+    raw = raw.replace('j10_modes', prefix+'modes').replace('j10_ae', prefix+'ae')
     raw = re.sub(r'^#define J10_.*$', '', raw, flags=re.MULTILINE)
     print(f'slot {slot}: {name} {ident:04x}, {count} modes, 24 MHz, preview {width}x{height}')
     return raw
@@ -71,5 +76,5 @@ if __name__ == '__main__':
     data += '\nstatic const struct aux_info aux_table[] = {\n'
     for slot, name, ident, count, width, height in SENSORS:
         data += (f'\t[{slot}] = {{ 0x{ident:04x}, "{name}_mipi_raw", '
-                 f'aux{slot}_info, aux{slot}_res, aux{slot}_modes, ARRAY_SIZE(aux{slot}_modes) }},\n')
+                 f'aux{slot}_info, aux{slot}_res, &aux{slot}_ae, aux{slot}_modes, ARRAY_SIZE(aux{slot}_modes) }},\n')
     (out/'aux-data.h').write_text(data+'};\n')

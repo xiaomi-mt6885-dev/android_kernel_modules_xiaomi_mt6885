@@ -15,6 +15,11 @@ struct j10_driver_info {
 	__u64 init;
 };
 
+struct j10_exposure {
+	__u32 min_gain, max_gain, min_iso, gain_step, gain_type;
+	__u32 min_shutter, exp_step;
+};
+
 struct j10_mode {
 	__u32 pclk, period, mipi, fps;
 	unsigned char crop[32];
@@ -32,16 +37,30 @@ struct j10_mode {
 #define J10_MIPI	3111
 #define J10_PCLK	3129
 #define J10_PERIOD	3130
+#define J10_GAIN_RANGE	3133
+#define J10_BASE_GAIN	3134
+#define J10_MIN_SHUTTER	3135
 
 #ifndef DEVICE_TEST
 static int j10_query_mode(__u32 feature, void __user *buf, __u32 len,
-			  const struct j10_mode *modes, unsigned int count)
+			  const struct j10_mode *modes, unsigned int count,
+			  const struct j10_exposure *ae)
 {
 	const struct j10_mode *m;
 	__u64 args[3] = {};
 	__u64 value;
 
 	switch (feature) {
+	case J10_GAIN_RANGE:
+	case J10_BASE_GAIN:
+		if (len != sizeof(args))
+			return -EINVAL;
+		break;
+	case J10_MIN_SHUTTER:
+		/* Only IMX682 Sunny and OV02B1B Ofilm return exposure step. */
+		if (len != sizeof(args) && (ae->exp_step || len != 16))
+			return -EINVAL;
+		break;
 	case J10_FPS:
 	case J10_MIPI:
 	case J10_PCLK:
@@ -58,9 +77,27 @@ static int j10_query_mode(__u32 feature, void __user *buf, __u32 len,
 	}
 	if (copy_from_user(args, buf, len))
 		return -EFAULT;
+	/* This feature returns all three slots, without a scenario input. */
+	if (feature == J10_BASE_GAIN) {
+		args[0] = ae->min_iso;
+		args[1] = ae->gain_step;
+		args[2] = ae->gain_type;
+		return copy_to_user(buf, args, sizeof(args)) ? -EFAULT : 0;
+	}
 	/* Refuse unused scenario slots before indexing any crop data. */
 	if (args[0] >= count)
 		return -EOPNOTSUPP;
+	if (feature == J10_GAIN_RANGE || feature == J10_MIN_SHUTTER) {
+		if (feature == J10_GAIN_RANGE) {
+			args[1] = ae->min_gain;
+			args[2] = ae->max_gain;
+		} else {
+			args[1] = ae->min_shutter;
+			if (ae->exp_step)
+				args[2] = ae->exp_step;
+		}
+		return copy_to_user(buf, args, len) ? -EFAULT : 0;
+	}
 	m = &modes[args[0]];
 	switch (feature) {
 	case J10_CROP:
@@ -121,7 +158,8 @@ static int j10_query(unsigned int cmd, void __user *arg, unsigned int id)
 			return -EINVAL;
 		return copy_to_user(payload, &info, sizeof(info)) ? -EFAULT : 0;
 	}
-	return j10_query_mode(q.feature, payload, len, j10_modes, ARRAY_SIZE(j10_modes));
+	return j10_query_mode(q.feature, payload, len, j10_modes, ARRAY_SIZE(j10_modes),
+			      &j10_ae);
 }
 #endif
 #endif

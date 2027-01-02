@@ -1,0 +1,66 @@
+--- j10-sen-hw.h
++++ j10-sen-hw.h
+@@ -187,7 +187,7 @@
+ 	s->sen_region = true;
+ 	if (need_bus) {
+ 		s->base[CG] = ioremap(CAM_BASE, 4096);
+-		s->base[SEN] = ioremap(SEN_BASE, 4096);
++		s->base[SEN] = ioremap(SEN_BASE, SEN_LEN);
+ 		if (!s->base[CG] || !s->base[SEN])
+ 			return -ENOMEM;
+ 	}
+--- j10-sen-enum.c
++++ j10-sen-enum.c
+@@ -5,6 +5,9 @@
+  * and sample the three relevant registers in a finite, exclusive hardware transaction.
+  * No MMIO is exposed to user space. No PHY access or sensor streaming.
+  */
++#ifndef J10_IDLE
++#error "Private bench only"
++#endif
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ #include <linux/capability.h>
+ #include <linux/miscdevice.h>
+@@ -22,6 +25,7 @@
+ static struct sen hw;
+ static DEFINE_MUTEX(sen_mutex);
+ static bool faulted, opened, tg_held;
++#include "rx-kernel.h"
+ 
+ static int sample_mux(struct sen *s, unsigned int *page)
+ {
+@@ -38,6 +42,8 @@
+ 		int disable;
+ 
+ 		ret = sen_mux_init(s, page);
++		if (!ret)
++			ret = rx_sample_pair(s, &receiver);
+ 		disable = sen_disable(s);
+ 		if (disable)
+ 			ret = disable;
+@@ -131,6 +137,10 @@
+ 	struct sen_mclk m;
+ 	int ret;
+ 
++	if (cmd == J10_RX_PAIR)
++		return copy_to_user(u, &receiver, sizeof(receiver)) ? -EFAULT : 0;
++	if (cmd == SEN_CSI_CLK || cmd == SEN_ISP_CLK)
++		return rx_measure(u);
+ 	if (cmd == SEN_RANGES)
+ 		return copy_to_user(u, &sen_abi, sizeof(sen_abi)) ? -EFAULT : 0;
+ 	if (!sen_parents(&hw))
+@@ -197,7 +207,7 @@
+ static struct miscdevice sen_misc = {
+ 	.minor = MISC_DYNAMIC_MINOR,
+ #ifdef J10_IDLE
+-	.name = "j10-seninf",
++	.name = "j10-sen-rx",
+ #else
+ 	.name = "seninf",
+ #endif
+@@ -236,4 +246,4 @@
+ module_init(sen_init);
+ module_exit(sen_exit);
+ MODULE_LICENSE("GPL");
+-MODULE_DESCRIPTION("MT6885 J10 read-only SENINF enumeration");
++MODULE_DESCRIPTION("MT6885 J10 SENINF receiver and clock measurement bench");

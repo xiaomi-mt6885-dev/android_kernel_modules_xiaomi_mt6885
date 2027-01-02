@@ -11,6 +11,29 @@ def once(text, marker):
     return text.index(marker)
 
 
+def exposure_step(text):
+    # These three features return scalar slots directly in feature_data.
+    features = {
+        'GAIN_RANGE_BY_SCENARIO': [(1, 'min_gain'), (2, 'max_gain')],
+        'BASE_GAIN_ISO_AND_STEP': [(0, 'min_gain_iso'), (1, 'gain_step'), (2, 'gain_type')],
+        'MIN_SHUTTER_BY_SCENARIO': [(1, 'min_shutter')],
+    }
+    step = '0U'
+    for name, outputs in features.items():
+        marker = 'case SENSOR_FEATURE_GET_' + name + ':'
+        start = once(text, marker) + len(marker)
+        body = text[start:text.index('break;', start)]
+        if name == 'MIN_SHUTTER_BY_SCENARIO' and 'imgsensor_info.exp_step' in body:
+            outputs.append((2, 'exp_step'))
+            step = 's->exp_step'
+        actual = ''.join(body.split())
+        expected = ''.join(f'*(feature_data+{i})=imgsensor_info.{field};'
+                           for i, field in outputs)
+        if actual != expected:
+            raise ValueError('unexpected feature data layout for ' + name)
+    return '#define J10_STOCK_EXP_STEP ' + step + '\n'
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("sensor", type=Path)
@@ -41,7 +64,7 @@ def main():
     pieces = [text[once(text, begin):once(text, end)] for begin, end in ranges]
     (args.out / "stock-mode.h").write_text(
         "/* SPDX-License-Identifier: GPL-2.0-only */\n#define DPHY_2LANE 0\n"
-        + "\n".join(pieces))
+        + exposure_step(text) + "\n".join(pieces))
 
 
 if __name__ == "__main__":
