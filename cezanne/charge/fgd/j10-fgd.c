@@ -9,10 +9,10 @@
 #include "j10-fgd.h"
 
 static_assert(sizeof(struct j10_fgd) == 28);
-static_assert(sizeof(struct j10_fgd_reply) == 32);
+static_assert(sizeof(struct j10_fgd_reply) == 44);
 static struct sock *fgd;
 static DEFINE_MUTEX(fgd_mutex);
-static unsigned int owner;
+static struct j10_session session;
 
 static int fgd_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -22,8 +22,7 @@ static int fgd_notify(struct notifier_block *nb, unsigned long action, void *dat
 	    !net_eq(n->net, &init_net))
 		return NOTIFY_DONE;
 	mutex_lock(&fgd_mutex);
-	if (n->portid == owner)
-		owner = 0;
+	j10_release(&session, n->portid);
 	mutex_unlock(&fgd_mutex);
 	return NOTIFY_OK;
 }
@@ -38,6 +37,19 @@ static int get_value(unsigned int cmd, int *out)
 	int ret;
 
 	switch (cmd) {
+	case J10_KPOC:
+	case J10_PTIM_VBAT:
+	case J10_PTIM_I: {
+		const char *propname = cmd == J10_KPOC ? "atag,boot" :
+			cmd == J10_PTIM_VBAT ? "atag,fg_swocv_v" : "atag,fg_swocv_i";
+		const void *data;
+		int len = 0;
+
+		if (!of_chosen)
+			return -ENODEV;
+		data = of_get_property(of_chosen, propname, &len);
+		return j10_boot_value(cmd, data, len, out);
+	}
 	case J10_PRESENT:
 		prop = POWER_SUPPLY_PROP_PRESENT;
 		break;
@@ -63,7 +75,7 @@ static int get_value(unsigned int cmd, int *out)
 		prop = POWER_SUPPLY_PROP_VOLTAGE_NOW;
 		break;
 	default:
-		return -EOPNOTSUPP;
+		return j10_gauge_read(cmd, out);
 	}
 	psy = power_supply_get_by_name(cmd == J10_PLUG ? "usb" : "battery");
 	if (!psy)
@@ -97,7 +109,7 @@ static void receive(struct sk_buff *skb)
 		return;
 	req = nlmsg_hdr(skb);
 	mutex_lock(&fgd_mutex);
-	ret = j10_fgd_dispatch(nlmsg_data(req), nlmsg_len(req), pid, &owner, get_value, &body);
+	ret = j10_fgd_dispatch(nlmsg_data(req), nlmsg_len(req), pid, &session, get_value, &body);
 	mutex_unlock(&fgd_mutex);
 	if (ret) {
 		err.error = ret;

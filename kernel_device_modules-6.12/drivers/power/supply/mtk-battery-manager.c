@@ -1179,6 +1179,23 @@ static int bs_psy_get_property(struct power_supply *psy,
 
 	/* gauge_get_property should check return value */
 	/* to avoid i2c suspend but query by other module */
+	if ((psp == POWER_SUPPLY_PROP_CURRENT_NOW || psp == POWER_SUPPLY_PROP_CURRENT_AVG) &&
+	    of_machine_is_compatible("xiaomi,cezanne")) {
+		struct mtk_battery *gm = bm->gm1;
+		enum gauge_property gp = psp == POWER_SUPPLY_PROP_CURRENT_NOW ?
+			GAUGE_PROP_CIC2 : GAUGE_PROP_AVERAGE_CURRENT;
+
+		if (!gm || !gm->is_probe_done || gm->disableGM30 || gm->bat_plug_out)
+			return -ENODATA;
+		ret = gauge_get_property_control(gm, gp, &curr_now, 1);
+		if (ret < 0)
+			return ret;
+		if (gp == GAUGE_PROP_CIC2)
+			gm->cic2 = curr_now;
+		val->intval = curr_now * 100;
+		return 0;
+	}
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		if (of_machine_is_compatible("xiaomi,cezanne")) {

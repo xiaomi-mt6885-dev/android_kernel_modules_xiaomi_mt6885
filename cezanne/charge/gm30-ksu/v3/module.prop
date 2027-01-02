@@ -1,0 +1,6 @@
+id=cezanne_gm30
+name=Cezanne GM30 cycle history
+version=1.2
+versionCode=3
+author=Cezanne kernel contributors
+description=Restore and verify saved GM30 cycles once after boot on opted-in J10 6.18 kernels. Leaves the vendor record unchanged.

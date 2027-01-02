@@ -126,6 +126,8 @@ int gauge_get_property_control(struct mtk_battery *gm, enum gauge_property gp,
 		ret = gauge_get_property(gm, gp, val);
 	} else if (mode == 0 || gm->no_prop_timeout_control) {
 		ret = gauge_get_property(gm, gp, val);
+		if (ret < 0)
+			return ret;
 		prop_control->val[prop_map] = *val;
 		prop_control->last_prop_update_time[prop_map] = ktime_get_boottime();
 	} else {
@@ -133,8 +135,12 @@ int gauge_get_property_control(struct mtk_battery *gm, enum gauge_property gp,
 		dtime = ktime_sub(ctime, prop_control->last_prop_update_time[prop_map]);
 		diff = ktime_to_ms(dtime);
 		prop_control->binder_counter += 1;
-		if (diff > prop_control->diff_time_th[prop_map]) {
+		/* A zero timestamp means no successful conversion yet. */
+		if (!prop_control->last_prop_update_time[prop_map] ||
+		    diff > prop_control->diff_time_th[prop_map]) {
 			ret = gauge_get_property(gm, gp, val);
+			if (ret < 0)
+				return ret;
 			prop_control->val[prop_map] = *val;
 			prop_control->last_prop_update_time[prop_map] = ctime;
 		} else {

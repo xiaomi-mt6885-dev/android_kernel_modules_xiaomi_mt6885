@@ -23,6 +23,7 @@
 #include <net/sock.h>
 #include "mtk_battery.h"
 #include "mtk_gauge.h"
+#include "j10-gauge-read.h"
 
 /* ============================================================ */
 /* pmic control start*/
@@ -1205,6 +1206,61 @@ void read_fg_hw_info_current_2(struct mtk_gauge *gauge_dev)
 
 }
 
+/*
+ * IAVG_VLD and IAVG[27:16] share a register. Keep the fallback CURRENT_OUT
+ * in this same latch window. instant_current() takes another latch and can
+ * release the outer sample prematurely. Only publish a complete sample.
+ */
+static int j10_read_current(struct mtk_gauge *gauge, bool average, int *out)
+{
+	int r_fg = READ_ONCE(gauge->hw_status.r_fg_value);
+	int tune = READ_ONCE(gauge->gm->fg_cust_data.car_tune_value);
+	unsigned int hi = 0, lo = 0;
+	int ret, release;
+	bool valid;
+	s64 value;
+
+	if (r_fg <= 0 || tune <= 0)
+		return -EINVAL;
+	ret = pre_gauge_update(gauge);
+	if (!ret && average)
+		ret = regmap_read(gauge->regmap, PMIC_FG_IAVG_VLD_ADDR, &hi);
+	valid = !!(hi & BIT(PMIC_FG_IAVG_VLD_SHIFT));
+	if (!ret)
+		ret = regmap_read(gauge->regmap, valid ? PMIC_FG_IAVG_15_00_ADDR :
+				  PMIC_FG_CURRENT_OUT_ADDR, &lo);
+	release = post_gauge_update(gauge);
+	if (ret || release)
+		return ret ?: release;
+
+	if (valid) {
+		value = sign_extend32(((hi & PMIC_FG_IAVG_27_16_MASK) << 16) |
+				      (lo & PMIC_FG_IAVG_15_00_MASK), 27);
+		/* Preserve both truncation points in the MT6359 calibration. */
+		if (check_mul_overflow(value * UNIT_FG_IAVG, (s64)tune, &value))
+			return -ERANGE;
+		value = div_s64(value, 1000000);
+		value = div_s64(value * DEFAULT_R_FG, r_fg);
+		value = div_s64(value, 100);
+	} else {
+		value = reg_to_current(gauge, lo & PMIC_FG_CURRENT_OUT_MASK);
+		value = div_s64(value * DEFAULT_R_FG, r_fg);
+		value = div_s64(value * tune, 1000);
+	}
+	/* power_supply exports microamps in an int. */
+	if (value > INT_MAX / 100 || value < INT_MIN / 100)
+		return -ERANGE;
+	if (average) {
+		if (!valid)
+			gauge->fg_hw_info.current_1 = value;
+		gauge->fg_hw_info.current_avg = value;
+		gauge->fg_hw_info.current_avg_sign = value < 0;
+		gauge->fg_hw_info.current_avg_valid = valid;
+	}
+	*out = value;
+	return 0;
+}
+
 static int average_current_get(struct mtk_gauge *gauge_dev,
 	struct mtk_gauge_sysfs_field_info *attr, int *data)
 {
@@ -1217,6 +1273,9 @@ static int average_current_get(struct mtk_gauge *gauge_dev,
 	int is_bat_charging = 0;
 	int iavg_vld;
 	int r_fg_value, car_tune_value;
+
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		return j10_read_current(gauge_dev, true, data);
 
 	r_fg_value = gauge_dev->hw_status.r_fg_value;
 	car_tune_value = gauge_dev->gm->fg_cust_data.car_tune_value;
@@ -1337,9 +1396,11 @@ static signed int fg_set_iavg_intr(struct mtk_gauge *gauge_dev, void *data)
 	long long fg_iavg_reg_ht, fg_iavg_reg_lt;
 	int fg_iavg_lth_28_16, fg_iavg_lth_15_00;
 	int fg_iavg_hth_28_16, fg_iavg_hth_15_00;
+	int ret;
 
-
-	average_current_get(gauge_dev, NULL, &iavg);
+	ret = average_current_get(gauge_dev, NULL, &iavg);
+	if (ret)
+		return ret;
 
 	iavg_ht = abs(iavg) + iavg_gap;
 	iavg_lt = abs(iavg) - iavg_gap;
@@ -1833,9 +1894,11 @@ int hw_info_set(struct mtk_gauge *gauge_dev,
 	if ((is_iavg_valid == 1) && (gauge_status->iavg_intr_flag == 0)) {
 		bm_debug(gauge_dev->gm, "[read_fg_hw_info]set first fg_set_iavg_intr %d %d\n",
 			is_iavg_valid, gauge_status->iavg_intr_flag);
-		gauge_status->iavg_intr_flag = 1;
 		iavg_th = gauge_dev->gm->fg_cust_data.diff_iavg_th;
 		ret = fg_set_iavg_intr(gauge_dev, &iavg_th);
+		if (ret)
+			return ret;
+		gauge_status->iavg_intr_flag = 1;
 	} else if (is_iavg_valid == 0) {
 		gauge_status->iavg_intr_flag = 0;
 		disable_gauge_irq(gauge_dev, FG_IAVG_H_IRQ);
@@ -2708,6 +2771,8 @@ static int boot_zcv_get(struct mtk_gauge *gauge_dev,
 static int battery_cic2_get(struct mtk_gauge *gauge, struct mtk_gauge_sysfs_field_info *attr,
 			    int *val)
 {
+	if (of_machine_is_compatible("xiaomi,cezanne"))
+		return j10_read_current(gauge, false, val);
 	*val = instant_current(gauge);
 	return 0;
 }
@@ -3950,6 +4015,95 @@ static int adc_cali_cdev_init(struct platform_device *pdev)
 	return 0;
 }
 
+/* Only publish the single J10 gauge after its LK/RTC state has been sampled.
+ * The diagnostic client never sees private battery pointers. Serialize removal
+ * with transactions, and use the same latch lock as gauge_get_property().
+ */
+static DEFINE_MUTEX(j10_reader_lock);
+static struct mtk_gauge *j10_reader;
+
+static int j10_gauge_value(struct mtk_gauge *gauge, unsigned int cmd, int *out)
+{
+	unsigned int raw;
+	int ret, avg;
+	u8 rtc;
+
+	switch (cmd) {
+	case J10_CAR:
+		return coulomb_get(gauge, NULL, out);
+	case J10_PLUGOUT:
+		*out = gauge->hw_status.is_bat_plugout;
+		break;
+	case J10_SHUTDOWN_TIME:
+		*out = gauge->gm->pl_shutdown_time;
+		break;
+	case J10_PLUGOUT_TIME:
+		*out = gauge->hw_status.bat_plug_out_time;
+		break;
+	case J10_FG_INITIALIZED:
+		ret = regmap_read(gauge->regmap, PMIC_FG_RSTB_STATUS_ADDR, &raw);
+		if (ret)
+			return ret;
+		*out = (raw >> PMIC_FG_RSTB_STATUS_SHIFT) & PMIC_FG_RSTB_STATUS_MASK;
+		break;
+	case J10_ZCV:
+		ret = regmap_read(gauge->regmap, PMIC_AUXADC_ADC_OUT_FGADC_PCHR_ADDR, &raw);
+		if (ret)
+			return ret;
+		*out = reg_to_mv_value(gauge, (raw >> PMIC_AUXADC_ADC_OUT_FGADC_PCHR_SHIFT) &
+				       PMIC_AUXADC_ADC_OUT_FGADC_PCHR_MASK);
+		break;
+	case J10_IAVG_VALID:
+		ret = j10_read_current(gauge, true, &avg);
+		if (ret)
+			return ret;
+		*out = gauge->fg_hw_info.current_avg_valid;
+		break;
+	case J10_RTC_UI_SOC:
+		rtc = get_rtc_spare_fg_value(gauge);
+		if (!j10_rtc_soc_valid(gauge, rtc))
+			return -ENODATA;
+		*out = rtc & 0x7f;
+		break;
+	case J10_CON0_SOC:
+	case J10_NVRAM_FAIL:
+		ret = regmap_read(gauge->regmap, PMIC_RG_SYSTEM_INFO_CON0_ADDR, &raw);
+		if (ret)
+			return ret;
+		*out = cmd == J10_CON0_SOC ? (raw >> 9) & 0x7f : (raw >> 4) & 1;
+		break;
+	case J10_RTC_INVALID:
+		*out = gauge->hw_status.rtc_invalid;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
+int j10_gauge_read(unsigned int cmd, int *out)
+{
+	struct mtk_gauge *gauge;
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	mutex_lock(&j10_reader_lock);
+	gauge = j10_reader;
+	if (gauge) {
+		mutex_lock(&gauge->ops_lock);
+		if (!gauge->gm->is_probe_done || gauge->gm->disableGM30 ||
+		    READ_ONCE(gauge->gm->in_sleep))
+			ret = -EAGAIN;
+		else
+			ret = j10_gauge_value(gauge, cmd, out);
+		mutex_unlock(&gauge->ops_lock);
+	}
+	mutex_unlock(&j10_reader_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(j10_gauge_read);
+
 static int mt6359_gauge_probe(struct platform_device *pdev)
 {
 	struct mtk_gauge *gauge;
@@ -4071,6 +4225,9 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 	if (of_machine_is_compatible("xiaomi,cezanne") &&
 	    of_property_read_bool(gauge->gm->profile_node, "mediatek,kernel-gauge") &&
 	    of_property_read_bool(pdev->dev.of_node, "xiaomi,gm30-restore")) {
+		mutex_lock(&j10_reader_lock);
+		j10_reader = gauge;
+		mutex_unlock(&j10_reader_lock);
 		ret = device_create_file(&gauge->psy->dev, &dev_attr_gm30_restore);
 		if (ret)
 			dev_warn(&pdev->dev, "GM30 import unavailable: %d\n", ret);
@@ -4089,6 +4246,10 @@ static void mt6359_gauge_remove(struct platform_device *pdev)
 	struct mtk_gauge *gauge = platform_get_drvdata(pdev);
 
 	if (gauge) {
+		mutex_lock(&j10_reader_lock);
+		if (j10_reader == gauge)
+			j10_reader = NULL;
+		mutex_unlock(&j10_reader_lock);
 		device_remove_file(&gauge->psy->dev, &dev_attr_gm30_restore);
 		devm_kfree(&pdev->dev, gauge);
 	}
